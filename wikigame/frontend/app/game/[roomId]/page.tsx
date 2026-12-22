@@ -6,7 +6,7 @@ import { io, Socket } from 'socket.io-client';
 import Mark from 'mark.js';
 import {
   AlertTriangle, ArrowLeft, Check, ChevronDown, ChevronUp, Copy, ExternalLink, Home, Info,
-  Loader2, Menu, RotateCcw, Search, Send, Trophy, X,
+  Loader2, Menu, RotateCcw, Search, Send, Shuffle, Trophy, X,
 } from 'lucide-react';
 import { LoadingScreen, type LoadingStatus } from '@/app/components/LoadingScreen';
 import { ThemeToggle } from '@/app/components/ThemeToggle';
@@ -15,10 +15,21 @@ import {
 } from '@/app/components/GameWidgets';
 import { useNow } from '@/app/hooks/useNow';
 import { SERVER_URL, displayTitle, sameTitle } from '@/app/lib/config';
-import type { ArticleSummary, ChatMessage, NavError, Player, RoomData } from '@/app/lib/types';
+import type {
+  ArticleSummary, ChatMessage, HintMode, HintResult, NavError, Player, RoomData, RoomSettingsPatch,
+} from '@/app/lib/types';
 
-const NAV_TIMEOUT_MS = 20000;
+// Navigation waits for the server, which may itself wait out a Wikipedia rate limit (up to ~15 s).
+const NAV_TIMEOUT_MS = 45000;
 const HINT_COOLDOWN_MS = 2000;
+const HINT_PENDING_MAX_MS = 30000;
+const ARTICLE_ATTEMPTS = 4;
+const ROUND_PRESETS_MIN = [1, 2, 3, 5, 10, 15, 20, 30];
+
+const sleepUnlessAborted = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
+  const t = setTimeout(resolve, ms);
+  signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+});
 
 export default function GamePage() {
   return (
@@ -54,7 +65,12 @@ function GameRoom() {
   const [navPending, setNavPending] = useState<string | null>(null);
   const [navError, setNavError] = useState<NavError | null>(null);
   const [hints, setHints] = useState<string[]>([]);
+  const [hintNotice, setHintNotice] = useState<HintResult | null>(null);
+  const [hintPending, setHintPending] = useState(false);
   const [hintCooldownUntil, setHintCooldownUntil] = useState(0);
+  const [loadNote, setLoadNote] = useState<string | null>(null);
+  const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
+  const currentArticleRef = useRef<string | undefined>(undefined);
 
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -94,7 +110,14 @@ function GameRoom() {
     s.on('joined', ({ id }: { id: string }) => setMyId(id));
     s.on('roomUpdate', (data: RoomData) => setRoom(data));
     s.on('chatMessage', (msg: ChatMessage) => setChat((prev) => [...prev.slice(-199), msg]));
-    s.on('hintResult', ({ hints: h }: { hints: string[] }) => setHints(h));
+    s.on('hintResult', (r: HintResult) => {
+      // A hint for an article the player has already left is stale: ignore it.
+      if (r.article && !sameTitle(r.article, currentArticleRef.current)) return;
+      setHintPending(false);
+      setHintNotice(r);
+      setHints(r.ok ? r.hints : []);
+    });
+    s.on('settingsError', ({ message }: { message: string }) => setSettingsNotice(message));
     s.on('articleNavigationError', (e: NavError) => {
       setNavPending(null);
       setArticleLoading(false);
@@ -157,6 +180,11 @@ function GameRoom() {
     return () => { alive = false; };
   }, [goalArticle]);
 
+  // Keeps the latest article visible to socket handlers (to drop stale hints).
+  useEffect(() => {
+    currentArticleRef.current = myArticle;
+  }, [myArticle]);
+
   // ----- Load the article the player is on (only when it actually changes) -----
   useEffect(() => {
     if (!myArticle || roomStatus !== 'playing' || myFinished) return;
@@ -166,31 +194,74 @@ function GameRoom() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setArticleLoading(true);
     setArticleError(null);
+    setLoadNote(null);
     setHints([]);
+    setHintNotice(null);
+    setHintPending(false);
     setNavPending(null);
     if (navTimer.current) { clearTimeout(navTimer.current); navTimer.current = null; }
 
-    (async () => {
-      try {
-        const res = await fetch(`${SERVER_URL}/api/article?title=${encodeURIComponent(myArticle)}`, { signal: ctrl.signal });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || `server responded ${res.status}`);
-        if (ctrl.signal.aborted) return;
-        setHtml(data.html);
+    const load = async () => {
+      // Busy or unreachable Wikipedia is retried quietly; only a final failure is shown.
+      for (let attempt = 1; ; attempt++) {
+        let retryable = false;
+        let message = '';
+        let waitMs = 1500 * attempt;
+        try {
+          const res = await fetch(`${SERVER_URL}/api/article?title=${encodeURIComponent(myArticle)}`, { signal: ctrl.signal });
+          const data = await res.json().catch(() => ({}));
+          if (ctrl.signal.aborted) return;
+          if (res.ok) {
+            setLoadNote(null);
+            setHtml(data.html);
+            setArticleLoading(false);
+            mainRef.current?.scrollTo({ top: 0 });
+            return;
+          }
+          retryable = res.status === 503 || res.status === 502;
+          message = data.error || `server responded ${res.status}`;
+          // Wait as long as the server asks (capped), otherwise back off a little more each time.
+          const hinted = Number(res.headers.get('Retry-After'));
+          if (Number.isFinite(hinted) && hinted > 0) waitMs = Math.min(hinted, 20) * 1000;
+        } catch (err) {
+          if (ctrl.signal.aborted) return;
+          retryable = true;
+          message = (err as Error).message;
+        }
+
+        if (retryable && attempt < ARTICLE_ATTEMPTS) {
+          setLoadNote(`Wikipedia is busy. Retrying (${attempt + 1}/${ARTICLE_ATTEMPTS})…`);
+          await sleepUnlessAborted(waitMs, ctrl.signal);
+          if (ctrl.signal.aborted) return;
+          continue;
+        }
+        setLoadNote(null);
         setArticleLoading(false);
-        mainRef.current?.scrollTo({ top: 0 });
-      } catch (err) {
-        if (ctrl.signal.aborted) return;
-        setArticleLoading(false);
-        setArticleError(`Couldn't load "${displayTitle(myArticle)}" (${(err as Error).message}).`);
+        setArticleError(`Couldn't load "${displayTitle(myArticle)}" (${message}).`);
+        return;
       }
-    })();
+    };
+    load();
 
     return () => {
       ctrl.abort();
       setArticleLoading(false);
     };
   }, [myArticle, myFinished, roomStatus, reloadToken]);
+
+  // A hint request that never gets an answer should not leave the button stuck.
+  useEffect(() => {
+    if (!hintPending) return;
+    const t = setTimeout(() => setHintPending(false), HINT_PENDING_MAX_MS);
+    return () => clearTimeout(t);
+  }, [hintPending]);
+
+  // Settings messages fade on their own.
+  useEffect(() => {
+    if (!settingsNotice) return;
+    const t = setTimeout(() => setSettingsNotice(null), 5000);
+    return () => clearTimeout(t);
+  }, [settingsNotice]);
 
   // ----- In-article search (Mark.js) -----
   useEffect(() => {
@@ -316,11 +387,18 @@ function GameRoom() {
   };
 
   const askHint = () => {
-    if (!socket || !iAmPlaying) return;
+    if (!socket || !iAmPlaying || hintPending) return;
     const now = Date.now();
     if (now < hintCooldownUntil) return;
     setHintCooldownUntil(now + HINT_COOLDOWN_MS);
+    setHintNotice(null);
+    setHintPending(true);
     socket.emit('requestHint', { roomId });
+  };
+
+  const dismissHint = () => {
+    setHints([]);
+    setHintNotice(null);
   };
 
   const sendChat = () => {
@@ -350,7 +428,11 @@ function GameRoom() {
 
   const retryAi = () => socket?.emit('solverRetry', { roomId });
 
-  const setHintMode = (mode: 'heuristic' | 'smart') => socket?.emit('setHintMode', { roomId, mode });
+  const updateSettings = (settings: RoomSettingsPatch) => socket?.emit('setRoomSettings', { roomId, settings });
+
+  // `undefined` leaves a side unchanged, `null` picks a fresh random article for it.
+  const setArticles = (start: string | null | undefined, goal: string | null | undefined) =>
+    socket?.emit('setArticles', { roomId, start, goal });
 
   const copyInvite = async () => {
     const url = `${window.location.origin}/?room=${roomId}`;
@@ -452,7 +534,15 @@ function GameRoom() {
                 <p className="text-[10px] text-blue-200 uppercase font-black tracking-widest">Clicks</p>
                 <p className="text-xl sm:text-3xl font-black leading-none tabular-nums" aria-live="polite">{me.clicks}</p>
               </div>
-              {iAmPlaying && <HintButton cooldownUntil={hintCooldownUntil} onClick={askHint} />}
+              {iAmPlaying && (
+                <HintButton
+                  cooldownUntil={hintCooldownUntil}
+                  pending={hintPending}
+                  cost={room.hintCost}
+                  left={room.maxHints > 0 ? Math.max(0, room.maxHints - (me.hintCount || 0)) : null}
+                  onClick={askHint}
+                />
+              )}
             </div>
 
             <div className="flex items-center gap-2 ml-auto md:ml-0">
@@ -568,7 +658,9 @@ function GameRoom() {
               copied={copied}
               onCopy={copyInvite}
               roomId={roomId}
-              onSetHintMode={setHintMode}
+              onUpdateSettings={updateSettings}
+              onSetArticles={setArticles}
+              settingsNotice={settingsNotice}
             />
           )}
 
@@ -634,18 +726,38 @@ function GameRoom() {
                 </Banner>
               )}
 
-              {hints.length > 0 && (
-                <Banner tone="amber" onDismiss={() => setHints([])}>
-                  <span className="font-bold uppercase text-xs">Hint:</span>
-                  {hints.map((h) => (
+              {hintPending && (
+                <p className="mx-3 sm:mx-4 md:mx-6 mt-3 text-xs text-amber-700 dark:text-amber-300 flex items-center gap-2" role="status">
+                  <Loader2 size={14} className="animate-spin" /> Finding a hint…
+                </p>
+              )}
+
+              {hintNotice && hintNotice.ok && (
+                <Banner tone="amber" onDismiss={dismissHint}>
+                  <span className="font-bold uppercase text-xs">{hintNotice.hints.length > 0 ? 'Hint:' : 'Tip:'}</span>
+                  {hintNotice.hints.map((h) => (
                     <span key={h} className="bg-white dark:bg-slate-800 px-2 py-0.5 rounded border border-amber-200 dark:border-amber-800 text-xs font-semibold">{displayTitle(h)}</span>
                   ))}
+                  {hintNotice.advice && <span className="text-xs">{hintNotice.advice}</span>}
+                  {hintNotice.note && <span className="basis-full text-xs opacity-80">{hintNotice.note}</span>}
+                </Banner>
+              )}
+
+              {hintNotice && !hintNotice.ok && (
+                <Banner tone="red" onDismiss={dismissHint}>
+                  <span className="flex-1 min-w-0">{hintNotice.message ?? 'No hint right now.'}</span>
                 </Banner>
               )}
 
               {navPending && (
                 <p className="mx-3 sm:mx-4 md:mx-6 mt-3 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2" role="status">
                   <Loader2 size={14} className="animate-spin" /> Opening “{displayTitle(navPending)}”…
+                </p>
+              )}
+
+              {loadNote && !articleError && (
+                <p className="mx-3 sm:mx-4 md:mx-6 mt-3 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2" role="status">
+                  <Loader2 size={14} className="animate-spin" /> {loadNote}
                 </p>
               )}
 
@@ -685,20 +797,30 @@ function CenteredMessage({ title, body, action }: { title: string; body: string;
   );
 }
 
-function HintButton({ cooldownUntil, onClick }: { cooldownUntil: number; onClick: () => void }) {
-  // Ticks only while cooling down, so the button re-enables on time without re-rendering the page.
-  // Ticks while the component is mounted (it is small), so the button re-enables on time.
+function HintButton({ cooldownUntil, pending, cost, left, onClick }: {
+  cooldownUntil: number;
+  pending: boolean;
+  cost: number;
+  left: number | null;
+  onClick: () => void;
+}) {
+  // Ticks while mounted, so the button re-enables on time without re-rendering the page.
   const now = useNow(250);
-  const ready = now >= cooldownUntil;
+  const exhausted = left === 0;
+  const ready = now >= cooldownUntil && !pending && !exhausted;
+  const costLabel = cost > 0 ? `−${cost}` : 'free';
+  const title = exhausted
+    ? 'No hints left for this race'
+    : `${cost > 0 ? `Costs ${cost} points` : 'No point cost'}${left !== null ? ` · ${left} left` : ''}`;
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={!ready}
       className="btn btn-amber uppercase"
-      title="Costs 50 points"
+      title={title}
     >
-      Hint (−50)
+      {pending ? 'Finding…' : exhausted ? 'No hints' : `Hint (${costLabel})`}
     </button>
   );
 }
@@ -748,13 +870,21 @@ function Banner({ tone, children, onDismiss }: { tone: 'red' | 'amber'; children
   );
 }
 
-const HINT_OPTIONS: { value: 'heuristic' | 'smart'; label: string; help: string }[] = [
-  { value: 'heuristic', label: 'Nudge', help: 'Points toward a related link (cheaper to reason about)' },
-  { value: 'smart', label: 'Best next click', help: 'Reveals the shortest path’s next link' },
+const HINT_OPTIONS: { value: HintMode; label: string; help: string }[] = [
+  { value: 'heuristic', label: 'Nudge', help: 'Points toward a related link' },
+  { value: 'smart', label: 'Best next click', help: 'Reveals the next link on the shortest path' },
 ];
 
+function formatRoundLength(totalSeconds: number): string {
+  const m = Math.floor(totalSeconds / 60);
+  const s = totalSeconds % 60;
+  if (m === 0) return `${s} sec`;
+  if (s === 0) return `${m} min`;
+  return `${m} min ${s} sec`;
+}
+
 function WaitingView({
-  room, iAmHost, onStart, onRetryAi, copied, onCopy, roomId, onSetHintMode,
+  room, iAmHost, onStart, onRetryAi, copied, onCopy, roomId, onUpdateSettings, onSetArticles, settingsNotice,
 }: {
   room: RoomData;
   iAmHost: boolean;
@@ -763,10 +893,10 @@ function WaitingView({
   copied: boolean;
   onCopy: () => void;
   roomId: string;
-  onSetHintMode: (mode: 'heuristic' | 'smart') => void;
+  onUpdateSettings: (patch: RoomSettingsPatch) => void;
+  onSetArticles: (start: string | null | undefined, goal: string | null | undefined) => void;
+  settingsNotice: string | null;
 }) {
-  const hintMode = room.hintMode ?? 'heuristic';
-  const hintLabel = HINT_OPTIONS.find((o) => o.value === hintMode)?.label ?? 'Nudge';
   const playerCount = Object.keys(room.players).length;
   return (
     <div className="flex flex-col items-center justify-center min-h-full p-6 text-center max-w-2xl mx-auto gap-5">
@@ -797,39 +927,238 @@ function WaitingView({
         {copied ? <Check size={16} /> : <Copy size={16} />} {copied ? 'Invite link copied' : `Copy invite (room ${roomId})`}
       </button>
 
-      <div className="w-full rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-950/30 px-5 py-4">
-        <p className="text-[10px] uppercase font-black tracking-widest text-amber-600 mb-2">Hints for this room</p>
-        {iAmHost ? (
-          <>
-            <div role="radiogroup" aria-label="Hint style" className="inline-flex rounded-xl bg-white dark:bg-slate-800 p-1 border border-amber-200 dark:border-amber-800 gap-1">
-              {HINT_OPTIONS.map((o) => (
-                <button
-                  key={o.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={hintMode === o.value}
-                  onClick={() => onSetHintMode(o.value)}
-                  className={`btn btn-sm ${hintMode === o.value ? 'btn-amber' : 'btn-ghost'}`}
-                >
-                  {o.label}
-                </button>
-              ))}
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
-              {HINT_OPTIONS.find((o) => o.value === hintMode)?.help}. Each hint costs 50 points.
-            </p>
-          </>
-        ) : (
-          <p className="text-sm text-slate-600 dark:text-slate-300">
-            <span className="font-bold">{hintLabel}</span>: {HINT_OPTIONS.find((o) => o.value === hintMode)?.help}. Each hint costs 50 points.
-          </p>
-        )}
-      </div>
+      {iAmHost ? (
+        <HostSettings room={room} onUpdateSettings={onUpdateSettings} onSetArticles={onSetArticles} settingsNotice={settingsNotice} />
+      ) : (
+        <SettingsSummary room={room} />
+      )}
 
       <div className="rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/30 px-5 py-3">
         <p className="text-[10px] uppercase font-black tracking-widest text-indigo-500 mb-1">AI benchmark</p>
         <AiSolverStatus room={room} onRetry={onRetryAi} />
       </div>
+    </div>
+  );
+}
+
+function SettingRow({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="space-y-2">
+      <p className="text-[10px] uppercase font-black tracking-widest text-slate-400">{label}</p>
+      {children}
+    </div>
+  );
+}
+
+function HostSettings({ room, onUpdateSettings, onSetArticles, settingsNotice }: {
+  room: RoomData;
+  onUpdateSettings: (patch: RoomSettingsPatch) => void;
+  onSetArticles: (start: string | null | undefined, goal: string | null | undefined) => void;
+  settingsNotice: string | null;
+}) {
+  const hintMode: HintMode = room.hintMode ?? 'heuristic';
+  const [customMinutes, setCustomMinutes] = useState('');
+  const fieldClass = 'h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 dark:text-white text-sm focus:ring-2 focus:ring-amber-400 outline-none';
+
+  const submitCustomMinutes = (e: React.FormEvent) => {
+    e.preventDefault();
+    const m = Number(customMinutes);
+    if (!Number.isInteger(m) || m < 1 || m > 60) return;
+    onUpdateSettings({ roundSeconds: m * 60 });
+    setCustomMinutes('');
+  };
+
+  return (
+    <div className="w-full rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-950/30 px-5 py-5 text-left space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[10px] uppercase font-black tracking-widest text-amber-600">Race settings</p>
+        <p className="text-[11px] text-slate-500 dark:text-slate-400">Only you can change these, and only before the race starts</p>
+      </div>
+
+      <SettingRow label="Race length">
+        <div className="flex flex-wrap gap-2">
+          {ROUND_PRESETS_MIN.map((m) => (
+            <button
+              key={m}
+              type="button"
+              aria-pressed={room.roundSeconds === m * 60}
+              className={`btn btn-sm ${room.roundSeconds === m * 60 ? 'btn-amber' : 'btn-ghost'}`}
+              onClick={() => onUpdateSettings({ roundSeconds: m * 60 })}
+            >
+              {m} min
+            </button>
+          ))}
+        </div>
+        <form className="flex flex-wrap items-center gap-2" onSubmit={submitCustomMinutes}>
+          <input
+            type="number"
+            min={1}
+            max={60}
+            inputMode="numeric"
+            placeholder="Custom minutes (1–60)"
+            aria-label="Custom race length in minutes"
+            value={customMinutes}
+            onChange={(e) => setCustomMinutes(e.target.value)}
+            className={`${fieldClass} w-48`}
+          />
+          <button type="submit" className="btn btn-sm btn-muted" disabled={!customMinutes}>Set</button>
+          <span className="text-xs text-slate-500 dark:text-slate-400">Current: <span className="font-bold">{formatRoundLength(room.roundSeconds)}</span></span>
+        </form>
+      </SettingRow>
+
+      <SettingRow label="Hint style">
+        <div role="radiogroup" aria-label="Hint style" className="inline-flex rounded-xl bg-white dark:bg-slate-800 p-1 border border-amber-200 dark:border-amber-800 gap-1">
+          {HINT_OPTIONS.map((o) => (
+            <button
+              key={o.value}
+              type="button"
+              role="radio"
+              aria-checked={hintMode === o.value}
+              onClick={() => onUpdateSettings({ hintMode: o.value })}
+              className={`btn btn-sm ${hintMode === o.value ? 'btn-amber' : 'btn-ghost'}`}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+        <p className="text-xs text-slate-500 dark:text-slate-400">{HINT_OPTIONS.find((o) => o.value === hintMode)?.help}.</p>
+      </SettingRow>
+
+      <div className="grid sm:grid-cols-3 gap-4">
+        <NumberSetting
+          key={`hintCost-${room.hintCost}`}
+          label="Hint cost"
+          suffix="points"
+          min={0}
+          max={200}
+          value={room.hintCost}
+          onCommit={(n) => onUpdateSettings({ hintCost: n })}
+        />
+        <NumberSetting
+          key={`maxHints-${room.maxHints}`}
+          label="Hints per racer"
+          suffix="0 = unlimited"
+          min={0}
+          max={20}
+          value={room.maxHints}
+          onCommit={(n) => onUpdateSettings({ maxHints: n })}
+        />
+        <NumberSetting
+          key={`clickCost-${room.clickCost}`}
+          label="Cost per click"
+          suffix="points"
+          min={0}
+          max={100}
+          value={room.clickCost}
+          onCommit={(n) => onUpdateSettings({ clickCost: n })}
+        />
+      </div>
+
+      <SettingRow label="Articles">
+        <div className="grid sm:grid-cols-2 gap-3">
+          <ArticleInput label="Start" current={room.startArticle} pinned={!!room.startPinned} onApply={(t) => onSetArticles(t, undefined)} />
+          <ArticleInput label="Goal" current={room.goalArticle} pinned={!!room.goalPinned} onApply={(t) => onSetArticles(undefined, t)} />
+        </div>
+        <button type="button" className="btn btn-sm btn-ghost" onClick={() => onSetArticles(null, null)}>
+          <Shuffle size={14} /> Shuffle both
+        </button>
+      </SettingRow>
+
+      {settingsNotice && (
+        <p role="alert" className="text-sm font-semibold text-red-600 dark:text-red-400">{settingsNotice}</p>
+      )}
+    </div>
+  );
+}
+
+function NumberSetting({ label, suffix, min, max, value, onCommit }: {
+  label: string;
+  suffix: string;
+  min: number;
+  max: number;
+  value: number;
+  onCommit: (n: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  const commit = () => {
+    const n = Number(draft);
+    if (draft.trim() !== '' && Number.isInteger(n) && n >= min && n <= max) {
+      if (n !== value) onCommit(n);
+    } else {
+      setDraft(String(value));
+    }
+  };
+  return (
+    <label className="block space-y-1">
+      <span className="text-[10px] uppercase font-black tracking-widest text-slate-400">{label}</span>
+      <span className="flex items-center gap-2">
+        <input
+          type="number"
+          inputMode="numeric"
+          min={min}
+          max={max}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } }}
+          className="h-9 w-24 px-3 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 dark:text-white text-sm focus:ring-2 focus:ring-amber-400 outline-none"
+        />
+        <span className="text-xs text-slate-500 dark:text-slate-400">{suffix}</span>
+      </span>
+    </label>
+  );
+}
+
+function ArticleInput({ label, current, pinned, onApply }: {
+  label: string;
+  current: string;
+  pinned: boolean;
+  onApply: (title: string | null) => void;
+}) {
+  const [draft, setDraft] = useState('');
+  return (
+    <form
+      className="space-y-1"
+      onSubmit={(e) => { e.preventDefault(); onApply(draft.trim() || null); }}
+    >
+      <label className="text-[10px] uppercase font-black tracking-widest text-slate-400 block">
+        {label} {pinned && <span className="text-amber-600">· chosen</span>}
+      </label>
+      <div className="flex gap-2">
+        <input
+          type="text"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder={displayTitle(current)}
+          aria-label={`${label} article`}
+          maxLength={300}
+          className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 dark:text-white text-sm focus:ring-2 focus:ring-amber-400 outline-none"
+        />
+        <button type="submit" className="btn btn-sm btn-primary">{draft.trim() ? 'Set' : 'Random'}</button>
+      </div>
+    </form>
+  );
+}
+
+function SettingsSummary({ room }: { room: RoomData }) {
+  const hintLabel = HINT_OPTIONS.find((o) => o.value === (room.hintMode ?? 'heuristic'))?.label ?? 'Nudge';
+  const items: [string, string][] = [
+    ['Race length', formatRoundLength(room.roundSeconds)],
+    ['Hints', `${hintLabel} · ${room.hintCost > 0 ? `${room.hintCost} points each` : 'free'}`],
+    ['Hints per racer', room.maxHints > 0 ? `${room.maxHints}` : 'Unlimited'],
+    ['Cost per click', `${room.clickCost} points`],
+  ];
+  return (
+    <div className="w-full rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-950/30 px-5 py-4 text-left">
+      <p className="text-[10px] uppercase font-black tracking-widest text-amber-600 mb-3">Race settings</p>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
+        {items.map(([k, v]) => (
+          <div key={k}>
+            <dt className="text-xs text-slate-500 dark:text-slate-400">{k}</dt>
+            <dd className="font-bold text-slate-700 dark:text-slate-200">{v}</dd>
+          </div>
+        ))}
+      </dl>
     </div>
   );
 }

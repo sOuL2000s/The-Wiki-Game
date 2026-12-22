@@ -2,6 +2,17 @@
 
 ## Fixed
 
+**Hints ("Best next click" costing 50 points with no hint)**
+- The 50-point penalty was taken before the hint was computed and never refunded. Points are now charged only when a hint is delivered for the page the player is still on.
+- The best-next-click search had an 8 s budget and silently fell back to a different kind of hint on timeout. It now gets 20 s (`SMART_HINT_TIMEOUT_MS`), and a fallback says so in the banner.
+- A late hint could appear for a page the player had already left. Hints are now tied to the article they were requested on.
+- Failures show a clear "no points were charged" message, not a generic non-link tip.
+
+**Rate limits (HTTP 429)**
+- A 429 used to fail the hint, the article load or the click straight away, after about one second of retries.
+- The Wikipedia client now honours `Retry-After`, pauses all requests during a limit, retries with jittered backoff within a 15 s budget (`WIKI_RETRY_BUDGET_MS`), shares identical in-flight requests, and serves the last good copy during an outage.
+- Browsers never receive a 429. Busy Wikipedia returns 503 with `Retry-After`, and the article view retries quietly before showing an error.
+
 **AI solver ("AI is computing the optimal path…" hanging)**
 - The old solver searched one direction, fetching hundreds of articles per layer. It often hit a 90 s timeout and reported "not found".
 - It is now bidirectional (start forward, goal backward via "what links here"). It expands the smaller frontier, uses cached requests with a concurrency limit, and has hard time and request budgets.
@@ -35,6 +46,8 @@
 - TypeScript errors are no longer silenced (`ignoreBuildErrors` removed). The app type-checks and lints cleanly.
 
 ## Added
+- Host-controlled race settings in the lobby: race length (presets or 1–60 minutes), hint style, hint cost, hints per racer, points per click, and start/goal articles (chosen or shuffled). Guests see the same settings read-only.
+- Backend tests for the Wikipedia retry behaviour (`test/wiki-retry.test.js`) and an end-to-end test for host settings.
 - Random room codes, invite links (`/?room=1234`), and a copy-invite button.
 - Light/dark theme toggle, following the system preference on first visit.
 - Server status badge on the home page, and a `/health` endpoint.

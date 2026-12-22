@@ -287,3 +287,74 @@ test('health endpoint reports status', async () => {
   const data = await res.json();
   assert.equal(data.ok, true);
 });
+
+test('host controls race length, costs, hint cap and articles; guests cannot; bad input is rejected', async () => {
+  const host = await connect('hostsettings');
+  const guest = await connect('guestsettings');
+  const hj = waitFor(host, 'roomUpdate', (r) => r.players[host.id]);
+  host.emit('joinRoom', { roomId: '88888', username: 'Hosty' });
+  let room = await hj;
+  // Defaults come from the env used by this test run (ROUND_DURATION_MS=60000, HINT_COST unset).
+  assert.equal(room.roundSeconds, 60);
+  assert.equal(room.hintCost, 50);
+  assert.equal(room.clickCost, 10);
+  assert.equal(room.maxHints, 0);
+
+  const gj = waitFor(guest, 'roomUpdate', (r) => r.players[guest.id]);
+  guest.emit('joinRoom', { roomId: '88888', username: 'Guesty' });
+  await gj;
+
+  // A guest cannot change settings.
+  guest.emit('setRoomSettings', { roomId: '88888', settings: { roundSeconds: 120 } });
+  await sleep(200);
+  room = await snapshot(host, '88888', 'Hosty');
+  assert.equal(room.roundSeconds, 60);
+
+  // The host sets a 2-minute race, a 25-point hint, one hint per racer, and a 5-point click cost.
+  const changed = waitFor(guest, 'roomUpdate', (r) => r.roundSeconds === 120 && r.hintCost === 25 && r.maxHints === 1);
+  host.emit('setRoomSettings', { roomId: '88888', settings: { roundSeconds: 120, hintCost: 25, maxHints: 1, clickCost: 5 } });
+  room = await changed;
+  assert.equal(room.clickCost, 5);
+
+  // One bad field rejects the whole update.
+  const rejected = waitFor(host, 'settingsError');
+  host.emit('setRoomSettings', { roomId: '88888', settings: { roundSeconds: 999999, hintCost: 10 } });
+  assert.match((await rejected).message, /Race length/);
+  room = await snapshot(host, '88888', 'Hosty');
+  assert.equal(room.hintCost, 25, 'the valid field in a rejected update is not applied');
+
+  // Articles: an unknown title is rejected; a real one is pinned.
+  const missing = waitFor(host, 'settingsError');
+  host.emit('setArticles', { roomId: '88888', start: 'Nope' });
+  assert.match((await missing).message, /doesn't exist/);
+  const pinned = waitFor(guest, 'roomUpdate', (r) => r.startArticle === 'Gamma' && r.startPinned === true);
+  host.emit('setArticles', { roomId: '88888', start: 'Gamma' });
+  await pinned;
+  const restored = waitFor(guest, 'roomUpdate', (r) => r.startArticle === 'Alpha' && r.startPinned === true);
+  host.emit('setArticles', { roomId: '88888', start: 'Alpha' });
+  await restored;
+
+  // Race length is applied when the race starts.
+  const playing = waitFor(host, 'roomUpdate', (r) => r.status === 'playing');
+  host.emit('startGame', { roomId: '88888' });
+  room = await playing;
+  assert.equal(room.roundEndsAt - room.startTime, 120000);
+
+  // The first hint costs 25 and is delivered; the second is refused by the per-racer cap and costs nothing.
+  const first = waitFor(host, 'hintResult');
+  host.emit('requestHint', { roomId: '88888' });
+  const r1 = await first;
+  assert.equal(r1.ok, true);
+  assert.equal(r1.cost, 25);
+  assert.ok(r1.hints.length > 0);
+
+  await sleep(2100); // past the per-request cooldown
+  const second = waitFor(host, 'hintResult');
+  host.emit('requestHint', { roomId: '88888' });
+  const r2 = await second;
+  assert.equal(r2.ok, false);
+  assert.match(r2.message, /used all 1 hint/);
+  room = await snapshot(host, '88888', 'Hosty');
+  assert.equal(room.players[host.id].hintCount, 1);
+  assert.equal(room.players[host.id].points, -25, 'only the delivered hint was charged');
+});

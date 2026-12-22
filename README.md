@@ -11,7 +11,9 @@ A multiplayer web game where players race from a starting Wikipedia article to a
 - **Real-time multiplayer rooms** over Socket.IO, with invite links and random room codes.
 - **Validated navigation**: the server checks that every click is a real link on the page you're viewing.
 - **AI benchmark**: a bidirectional solver finds the optimal click path for every round, usually in a few seconds. Every hop is verified against the rendered page.
-- **Hints**: each costs 50 points. The host picks the style for the room in the lobby: **Nudge** (a related link) or **Best next click** (the shortest path's next link). The `HINT_MODE` environment variable sets the default.
+- **Host settings**: the host sets everything in the lobby before the race: race length (1–60 minutes or a preset), hint style, hint cost, hints per racer, points per click, and the start and goal articles (or shuffle them). Guests see the same settings read-only. Env vars (`ROUND_DURATION_MS`, `HINT_MODE`, `HINT_COST`, `CLICK_COST`, `MAX_HINTS`) set the defaults.
+- **Hints**: the host picks the style: **Nudge** (a related link) or **Best next click** (the shortest path's next link). A hint is charged only when it is delivered, so a failed or stale hint costs nothing.
+- **Reliable Wikipedia access**: rate limits (HTTP 429) and outages are absorbed by the server, which waits out `Retry-After`, retries with backoff, coalesces identical requests and falls back to the last good copy. Players see a "busy, retrying" note, not an error code.
 - **Live leaderboard** with clicks, score, hints, and current article for every racer.
 - **Reconnect support**: a dropped player can rejoin under the same name within the grace period.
 - **Room chat**, in-article search (Ctrl+F), light and dark themes, and a responsive layout for phones.
@@ -90,7 +92,7 @@ wikigame/
 
 ## 🧪 Testing
 
-- `npm test` (in `wikigame/`) runs 13 backend tests with no network access. They use a fake Wikipedia, so they're deterministic.
+- `npm test` (in `wikigame/`) runs 23 backend tests with no network access: solver unit tests, Wikipedia rate-limit tests, and end-to-end tests against a fake Wikipedia, so they're deterministic.
 - The frontend was checked with TypeScript, ESLint, a production build, and browser end-to-end runs (desktop, mobile, and two players).
 
 ---

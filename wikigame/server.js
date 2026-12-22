@@ -18,9 +18,26 @@ const CORS_ORIGIN = process.env.CORS_ORIGIN && process.env.CORS_ORIGIN !== '*'
 const ROUND_DURATION_MS = parseInt(process.env.ROUND_DURATION_MS || `${5 * 60 * 1000}`, 10);
 const DISCONNECT_GRACE_MS = parseInt(process.env.DISCONNECT_GRACE_MS || '120000', 10);
 const SOLVER_TIMEOUT_MS = parseInt(process.env.SOLVER_TIMEOUT_MS || '35000', 10);
+// "Best next click" gets a generous budget: a hint that arrives late is still worth paying for.
+const SMART_HINT_TIMEOUT_MS = parseInt(process.env.SMART_HINT_TIMEOUT_MS || '20000', 10);
 const CLOSENESS_TIMEOUT_MS = 6000;
-const DEFAULT_HINT_MODE = process.env.HINT_MODE === 'smart' ? 'smart' : 'heuristic';
 const HINT_MODES = ['heuristic', 'smart'];
+const DEFAULT_HINT_MODE = process.env.HINT_MODE === 'smart' ? 'smart' : 'heuristic';
+
+// Room settings the host can change in the lobby. Defaults come from env; limits are enforced on every write.
+const SETTING_LIMITS = {
+  roundSeconds: { min: 30, max: 3600 },
+  hintCost: { min: 0, max: 200 },
+  clickCost: { min: 0, max: 100 },
+  maxHints: { min: 0, max: 20 }, // 0 = unlimited
+};
+const DEFAULT_SETTINGS = {
+  roundSeconds: parseIntInRange(Math.round(ROUND_DURATION_MS / 1000), 300, SETTING_LIMITS.roundSeconds),
+  hintCost: parseIntInRange(process.env.HINT_COST, 50, SETTING_LIMITS.hintCost),
+  clickCost: parseIntInRange(process.env.CLICK_COST, 10, SETTING_LIMITS.clickCost),
+  maxHints: parseIntInRange(process.env.MAX_HINTS, 0, SETTING_LIMITS.maxHints),
+  hintMode: DEFAULT_HINT_MODE,
+};
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'rooms-data.json');
 const ROOM_IDLE_PRUNE_MS = 6 * 60 * 60 * 1000;
 const HINT_COOLDOWN_MS = 2000;
@@ -41,10 +58,42 @@ const sanitizeTitle = (v) => {
 };
 const isRoundOver = (room) => !!room.roundEndsAt && Date.now() >= room.roundEndsAt;
 
+const SETTING_LABELS = {
+  roundSeconds: 'Race length (seconds)',
+  hintCost: 'Hint cost',
+  clickCost: 'Click cost',
+  maxHints: 'Max hints',
+};
+
+function formatDuration(totalSeconds) {
+  const m = Math.floor(totalSeconds / 60);
+  const s = totalSeconds % 60;
+  if (m === 0) return `${s} second${s === 1 ? '' : 's'}`;
+  if (s === 0) return `${m} minute${m === 1 ? '' : 's'}`;
+  return `${m} min ${s} s`;
+}
+
+// Accepts an integer (number or digit string) inside [min, max]; anything else is null.
+function parseIntInRange(value, fallback, { min, max }) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const str = String(value).trim();
+  if (!/^-?\d+$/.test(str)) return fallback;
+  const n = Number(str);
+  return n >= min && n <= max ? n : fallback;
+}
+function validInt(value, limits) {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  const str = String(value).trim();
+  if (!/^\d+$/.test(str)) return null;
+  const n = Number(str);
+  return n >= limits.min && n <= limits.max ? n : null;
+}
+
 // ---------- Room state ----------
 const rooms = loadRoomsFromDisk();
 const pendingRooms = new Map();   // roomId -> Promise, guards concurrent creation
 const hintCooldown = new Map();   // socket.id -> last hint timestamp
+const hintInFlight = new Map();   // socket.id -> true while a hint is being computed
 const chatTimes = new Map();      // socket.id -> recent chat timestamps
 
 function touch(room) {
@@ -81,6 +130,8 @@ function newRoomState({ start, goal }) {
     startArticle: start.title,
     goalArticle: goal.title,
     goalPageId: goal.pageid ?? null,
+    startPinned: false,   // true when the host chose this article instead of a random one
+    goalPinned: false,
     status: 'waiting',
     hostId: null,
     startTime: null,
@@ -93,16 +144,20 @@ function newRoomState({ start, goal }) {
     solverToken: 0,
     roundId: 0,
     busy: false,
-    hintMode: DEFAULT_HINT_MODE,
+    ...DEFAULT_SETTINGS,
     lastActivity: new Date(),
   };
 }
 
-async function pickStartAndGoal() {
-  const start = await wiki.getRandomArticle();
-  let goal = await wiki.getRandomArticle();
+// Picks a fresh start/goal pair. Articles the host pinned are kept.
+async function pickStartAndGoal(keep = {}) {
+  let start = keep.start ?? await wiki.getRandomArticle();
+  let goal = keep.goal ?? await wiki.getRandomArticle();
   for (let i = 0; i < 5 && wiki.sameTitle(start.title, goal.title); i++) {
-    goal = await wiki.getRandomArticle();
+    // Re-roll whichever side is random; if both are pinned, the host already chose distinct articles.
+    if (!keep.start) start = await wiki.getRandomArticle();
+    else if (!keep.goal) goal = await wiki.getRandomArticle();
+    else break;
   }
   return { start, goal };
 }
@@ -185,6 +240,11 @@ function loadRoomsFromDisk() {
     room.roundId = room.roundId || 0;
     room.busy = false;
     room.hintMode = HINT_MODES.includes(room.hintMode) ? room.hintMode : DEFAULT_HINT_MODE;
+    for (const [key, limits] of Object.entries(SETTING_LIMITS)) {
+      room[key] = parseIntInRange(room[key], DEFAULT_SETTINGS[key], limits);
+    }
+    room.startPinned = !!room.startPinned;
+    room.goalPinned = !!room.goalPinned;
     room.players = room.players || {};
 
     for (const socketId of Object.keys(room.players)) {
@@ -292,7 +352,7 @@ function applyMove(roomId, player, article) {
   player.currentArticle = article.title;
   player.clicks += 1;
   player.history.push(article.title);
-  player.points -= 10;
+  player.points -= room.clickCost;
 
   if (isGoal(room, article)) {
     player.finished = true;
@@ -370,22 +430,24 @@ async function endRound(roomId, reason) {
   broadcastRoom(roomId);
 }
 
-// Hints: heuristic (default) or the solver's next click (HINT_MODE=smart).
+// Hint results: `hints` are clickable article titles; `advice` is a plain sentence when no link helps.
+// Throws only when Wikipedia stays unreachable; the caller then charges nothing.
 async function heuristicHints(current, goal) {
-  const [cur, inLinks, summary, categories] = await Promise.all([
-    wiki.getRendered(current),
-    wiki.getInLinks(goal),
-    wiki.getSummary(goal),
-    wiki.getCategories(goal),
+  // The current page is essential; the goal-side data only improves the guess, so a miss there degrades gracefully.
+  const cur = await wiki.getRendered(current);
+  const [inLinks, summary, categories] = await Promise.all([
+    wiki.getInLinks(goal).catch(() => null),
+    wiki.getSummary(goal).catch(() => null),
+    wiki.getCategories(goal).catch(() => []),
   ]);
-  if (!cur) return ['Try navigating to a more general topic first.'];
+  if (!cur) return { hints: [], advice: 'Try navigating to a more general topic first.' };
 
   const links = cur.links;
-  if (links.some((l) => wiki.sameTitle(l, goal))) return [goal];
+  if (links.some((l) => wiki.sameTitle(l, goal))) return { hints: [goal] };
 
   const sources = new Set((inLinks?.sources || []).map((s) => s.toLowerCase()));
   const direct = links.filter((l) => sources.has(l.toLowerCase()));
-  if (direct.length > 0) return direct.sort((a, b) => a.length - b.length).slice(0, 2);
+  if (direct.length > 0) return { hints: direct.sort((a, b) => a.length - b.length).slice(0, 2) };
 
   const STOP = new Set(['about', 'after', 'before', 'could', 'every', 'from', 'great', 'have', 'their', 'there', 'these', 'they', 'this', 'were', 'which', 'would']);
   const keywords = (text) => String(text || '').toLowerCase()
@@ -405,31 +467,43 @@ async function heuristicHints(current, goal) {
     })
     .filter((i) => i.score > 0)
     .sort((a, b) => b.score - a.score);
-  if (scored.length > 0) return scored.slice(0, 2).map((i) => i.link);
+  if (scored.length > 0) return { hints: scored.slice(0, 2).map((i) => i.link) };
 
   const catHints = links.filter((link) => {
     const l = link.toLowerCase();
     return categories.some((c) => l.includes(c) || c.includes(l));
   });
-  if (catHints.length > 0) return catHints.slice(0, 2);
+  if (catHints.length > 0) return { hints: catHints.slice(0, 2) };
 
-  return ['Try navigating to a more general topic first.'];
+  return { hints: [], advice: 'Try navigating to a more general topic first.' };
 }
 
+/**
+ * Returns { hints, advice?, mode, note? } for the player's current article.
+ * "smart" asks the solver for the next click on the shortest path. If that is not
+ * available in time, it falls back to a nudge and says so in `note`, so the player
+ * knows what they paid for. Throws only if Wikipedia stays unreachable.
+ */
 async function computeHints(current, goal, mode) {
   if (mode === 'smart') {
-    const sol = await solvePath(current, goal, wikiApi, { timeoutMs: 8000, maxAttempts: 2 }).catch(() => null);
-    if (sol && sol.found && sol.path.length > 1) return [sol.path[1]];
+    const sol = await solvePath(current, goal, wikiApi, { timeoutMs: SMART_HINT_TIMEOUT_MS, maxAttempts: 2 }).catch(() => null);
+    if (sol && sol.found && sol.path.length > 1) {
+      // Only offer a link the player can really click on this page.
+      const page = await wiki.getRendered(current).catch(() => null);
+      const next = sol.path[1];
+      if (!page || page.links.some((l) => wiki.sameTitle(l, next))) {
+        return { hints: [next], mode: 'smart' };
+      }
+    }
+    const nudge = await heuristicHints(current, goal);
+    return { ...nudge, mode: 'nudge', note: 'The shortest-path search ran out of time, so this is a nudge instead.' };
   }
-  return heuristicHints(current, goal).catch((err) => {
-    console.error('Hint generation failed:', err.message);
-    return ['Try a related major category.'];
-  });
+  return { ...(await heuristicHints(current, goal)), mode: 'nudge' };
 }
 
 // ---------- Socket.IO ----------
 const app = express();
-app.use(cors({ origin: CORS_ORIGIN }));
+app.use(cors({ origin: CORS_ORIGIN, exposedHeaders: ['Retry-After'] })); // lets the browser read the back-off hint
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: CORS_ORIGIN } });
 
@@ -462,17 +536,23 @@ async function handleNavigate(socket, payload) {
   const fromArticle = player.currentArticle;
 
   // Anti-cheat: the target must be a link on the page the player is viewing.
-  const source = await wiki.getRendered(fromArticle);
-  if (!source) {
-    return emitNavError(socket, `Couldn't check the links on "${fromArticle}". Try again.`, target, true);
+  let source;
+  let dest;
+  try {
+    source = await wiki.getRendered(fromArticle);
+    if (!source) {
+      return emitNavError(socket, `Couldn't check the links on "${fromArticle}". Try again.`, target, true);
+    }
+    if (!source.links.some((l) => wiki.sameTitle(l, target))) {
+      return emitNavError(socket, `"${target}" isn't a link on this page.`, target, false);
+    }
+    dest = await wiki.getRendered(target);
+  } catch (err) {
+    if (!wiki.isBusyError(err)) throw err;
+    return emitNavError(socket, 'Wikipedia is busy right now. Your click was not counted. Try again in a moment.', target, true);
   }
-  if (!source.links.some((l) => wiki.sameTitle(l, target))) {
-    return emitNavError(socket, `"${target}" isn't a link on this page.`, target, false);
-  }
-
-  const dest = await wiki.getRendered(target);
   if (!dest) {
-    return emitNavError(socket, `Oops! We couldn't load "${target}". It might have been deleted, renamed, or there was a temporary issue.`, target, true);
+    return emitNavError(socket, `Oops! We couldn't load "${target}". It might have been deleted or renamed.`, target, false);
   }
 
   // The player may have moved (or the round ended) while we were fetching.
@@ -568,13 +648,13 @@ io.on('connection', (socket) => {
     room.status = 'playing';
     room.roundId += 1;
     room.startTime = Date.now();
-    room.roundEndsAt = room.startTime + ROUND_DURATION_MS;
+    room.roundEndsAt = room.startTime + room.roundSeconds * 1000;
     room.endReason = null;
     room.finalRanking = null;
     touch(room);
     scheduleSave();
     broadcastRoom(roomId);
-    systemMessage(roomId, `Race started! You have ${Math.round(ROUND_DURATION_MS / 60000)} minute(s).`);
+    systemMessage(roomId, `Race started! You have ${formatDuration(room.roundSeconds)}.`);
   });
 
   on(socket, 'playAgain', async (payload) => {
@@ -584,7 +664,10 @@ io.on('connection', (socket) => {
 
     room.busy = true;
     try {
-      const pair = await pickStartAndGoal();
+      const keep = {};
+      if (room.startPinned) keep.start = { title: room.startArticle };
+      if (room.goalPinned) keep.goal = { title: room.goalArticle, pageid: room.goalPageId };
+      const pair = await pickStartAndGoal(keep);
       if (rooms[roomId] !== room || room.hostId !== socket.id) return;
 
       room.status = 'waiting';
@@ -616,16 +699,113 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Host picks the hint style for the room. Only while the lobby is open, so a round is never re-scored mid-race.
+  // Host-only lobby settings. Only while the lobby is open, so a race is never re-scored mid-round.
+  // Every field is validated before anything is applied; a bad value rejects the whole update.
+  function settingsError(socket, message) {
+    socket.emit('settingsError', { message });
+  }
+
+  function applySettings(room, patch) {
+    const next = {};
+    for (const [key, limits] of Object.entries(SETTING_LIMITS)) {
+      if (patch[key] === undefined) continue;
+      const value = validInt(patch[key], limits);
+      if (value === null) return { error: `${SETTING_LABELS[key]} must be a whole number from ${limits.min} to ${limits.max}.` };
+      next[key] = value;
+    }
+    if (patch.hintMode !== undefined) {
+      if (!HINT_MODES.includes(patch.hintMode)) return { error: 'Unknown hint style.' };
+      next.hintMode = patch.hintMode;
+    }
+    Object.assign(room, next);
+    return { ok: true, changed: Object.keys(next).length > 0 };
+  }
+
+  on(socket, 'setRoomSettings', (payload) => {
+    const room = roomForSocket(socket, payload?.roomId);
+    if (!room || room.hostId !== socket.id || room.status !== 'waiting') return;
+    const patch = payload?.settings && typeof payload.settings === 'object' ? payload.settings : {};
+    const result = applySettings(room, patch);
+    if (result.error) return settingsError(socket, result.error);
+    if (result.changed) {
+      touch(room);
+      scheduleSave();
+      broadcastRoom(socket.data.roomId);
+    }
+  });
+
+  // Back-compat: the single-field event the first version of the lobby used.
   on(socket, 'setHintMode', (payload) => {
     const room = roomForSocket(socket, payload?.roomId);
-    const mode = payload?.mode;
     if (!room || room.hostId !== socket.id || room.status !== 'waiting') return;
-    if (!HINT_MODES.includes(mode)) return;
-    room.hintMode = mode;
+    if (!HINT_MODES.includes(payload?.mode)) return;
+    room.hintMode = payload.mode;
     touch(room);
     scheduleSave();
     broadcastRoom(socket.data.roomId);
+  });
+
+  // Host picks the start and/or goal article. `null` for a side means "random again".
+  // Both sides are checked against Wikipedia before anything changes.
+  on(socket, 'setArticles', async (payload) => {
+    const room = roomForSocket(socket, payload?.roomId);
+    if (!room || room.hostId !== socket.id || room.status !== 'waiting' || room.busy) return;
+    const roomId = socket.data.roomId;
+
+    const want = { start: payload?.start, goal: payload?.goal };
+    const titles = {};
+    for (const side of ['start', 'goal']) {
+      if (want[side] === undefined) continue;
+      if (want[side] === null || want[side] === '') { titles[side] = null; continue; }
+      const t = sanitizeTitle(want[side]);
+      if (!t || wiki.isNonArticleTitle(t)) return settingsError(socket, `Pick a regular article for the ${side}.`);
+      titles[side] = t;
+    }
+    if (titles.start && titles.goal && wiki.sameTitle(titles.start, titles.goal)) {
+      return settingsError(socket, 'The start and goal must be different articles.');
+    }
+
+    room.busy = true;
+    try {
+      const resolved = {};
+      for (const side of Object.keys(titles)) {
+        if (titles[side] === null) continue;
+        let info;
+        try {
+          info = await wiki.getRendered(titles[side]);
+        } catch (err) {
+          if (!wiki.isBusyError(err)) throw err;
+          return settingsError(socket, 'Wikipedia is busy right now. Try again in a moment.');
+        }
+        if (!info) return settingsError(socket, `"${titles[side]}" doesn't exist on Wikipedia.`);
+        resolved[side] = { title: info.title, pageid: info.pageid };
+      }
+      if (rooms[roomId] !== room || room.status !== 'waiting') return;
+
+      // Randomise any side the host cleared, avoiding a clash with the other side.
+      const pair = await pickStartAndGoal({
+        start: resolved.start ?? (titles.start === undefined ? { title: room.startArticle } : undefined),
+        goal: resolved.goal ?? (titles.goal === undefined ? { title: room.goalArticle, pageid: room.goalPageId } : undefined),
+      });
+      if (rooms[roomId] !== room || room.status !== 'waiting') return;
+      if (wiki.sameTitle(pair.start.title, pair.goal.title)) {
+        return settingsError(socket, 'The start and goal must be different articles.');
+      }
+
+      room.startArticle = pair.start.title;
+      room.goalArticle = pair.goal.title;
+      room.goalPageId = pair.goal.pageid ?? null;
+      // A side is pinned only if the host picked it; a side left alone keeps its previous pin state.
+      if (titles.start !== undefined) room.startPinned = titles.start !== null;
+      if (titles.goal !== undefined) room.goalPinned = titles.goal !== null;
+      room.aiSolution = null;
+      touch(room);
+      scheduleSave();
+      broadcastRoom(roomId);
+      startSolver(roomId);
+    } finally {
+      room.busy = false;
+    }
   });
 
   on(socket, 'solverRetry', (payload) => {
@@ -647,7 +827,13 @@ io.on('connection', (socket) => {
 
     const current = player.currentArticle;
     const previous = player.history[player.history.length - 2];
-    const dest = await wiki.getRendered(previous);
+    let dest;
+    try {
+      dest = await wiki.getRendered(previous);
+    } catch (err) {
+      if (!wiki.isBusyError(err)) throw err;
+      return emitNavError(socket, 'Wikipedia is busy right now. Try going back again in a moment.', previous, true);
+    }
     if (!dest) {
       return emitNavError(socket, `Couldn't reload "${previous}".`, previous, true);
     }
@@ -665,20 +851,61 @@ io.on('connection', (socket) => {
     const ctx = playerFor(socket, payload?.roomId);
     if (!ctx) return;
     const { room, player, roomId } = ctx;
-    if (room.status !== 'playing' || player.finished) return;
+    if (room.status !== 'playing' || player.finished || isRoundOver(room)) return;
+    if (hintInFlight.get(socket.id)) return; // one hint at a time per racer
 
     const now = Date.now();
     if (now - (hintCooldown.get(socket.id) || 0) < HINT_COOLDOWN_MS) return;
-    hintCooldown.set(socket.id, now);
 
+    const article = player.currentArticle;
+    const roundId = room.roundId;
+    const hintResult = (body) => socket.emit('hintResult', { article, cost: room.hintCost, ...body });
+
+    if (room.maxHints > 0 && player.hintCount >= room.maxHints) {
+      return hintResult({ ok: false, hints: [], message: `You have used all ${room.maxHints} hint${room.maxHints === 1 ? '' : 's'} for this race.` });
+    }
+
+    hintCooldown.set(socket.id, now);
+    hintInFlight.set(socket.id, true);
+    let result = null;
+    let failure = null;
+    try {
+      result = await computeHints(article, room.goalArticle, room.hintMode);
+    } catch (err) {
+      failure = err;
+    } finally {
+      hintInFlight.delete(socket.id);
+    }
+
+    // The player moved on, or the round ended, while we were working: drop the answer and charge nothing.
+    if (rooms[roomId] !== room || room.roundId !== roundId || player.currentArticle !== article || player.finished || room.status !== 'playing') return;
+
+    if (failure || !result || (result.hints.length === 0 && !result.advice)) {
+      const busy = failure && wiki.isBusyError(failure);
+      if (failure && !busy) console.error('Hint generation failed:', failure.message);
+      return hintResult({
+        ok: false,
+        hints: [],
+        message: busy
+          ? 'Wikipedia is busy right now, so no hint could be fetched. Nothing was charged. Try again in a few seconds.'
+          : 'No hint was found for this article. Nothing was charged.',
+      });
+    }
+
+    // Charged only now, once a hint is actually being delivered.
     player.hintCount += 1;
-    player.points -= 50;
+    player.points -= room.hintCost;
     touch(room);
     scheduleSave();
     broadcastRoom(roomId);
 
-    const hints = await computeHints(player.currentArticle, room.goalArticle, room.hintMode);
-    socket.emit('hintResult', { hints });
+    hintResult({
+      ok: true,
+      hints: result.hints,
+      advice: result.advice ?? null,
+      mode: result.mode,
+      note: result.note ?? null,
+    });
   });
 
   on(socket, 'chatMessage', (payload) => {
@@ -712,6 +939,7 @@ io.on('connection', (socket) => {
 
   socket.on('disconnect', () => {
     hintCooldown.delete(socket.id);
+    hintInFlight.delete(socket.id);
     chatTimes.delete(socket.id);
     const roomId = socket.data.roomId;
     const room = roomId && rooms[roomId];
@@ -731,6 +959,17 @@ app.get('/health', (_req, res) => {
   res.json({ ok: true, rooms: Object.keys(rooms).length, uptimeSec: Math.round(process.uptime()) });
 });
 
+// Wikipedia rate limits and outages never reach the browser as a 429: the wiki layer retries
+// within a budget, serves stale copies when it can, and only then answers 503 with Retry-After.
+function sendUpstreamError(res, err) {
+  if (wiki.isBusyError(err)) {
+    res.set('Retry-After', String(err.retryAfterSec));
+    return res.status(503).json({ error: 'Wikipedia is busy right now. Retrying…', retryAfterSec: err.retryAfterSec });
+  }
+  console.error('Upstream error:', err.message);
+  return res.status(502).json({ error: 'Wikipedia could not be reached.' });
+}
+
 app.get('/api/article', async (req, res) => {
   const title = sanitizeTitle(req.query.title);
   if (!title) return res.status(400).json({ error: 'Title required' });
@@ -739,7 +978,7 @@ app.get('/api/article', async (req, res) => {
     if (!data) return res.status(404).json({ error: 'Article not found' });
     res.json({ title: data.title, pageid: data.pageid, html: data.html });
   } catch (err) {
-    res.status(502).json({ error: `Wikipedia is unavailable right now (${err.message})` });
+    sendUpstreamError(res, err);
   }
 });
 
@@ -751,7 +990,7 @@ app.get('/api/wiki-summary', async (req, res) => {
     if (!data) return res.status(404).json({ error: 'Summary not found' });
     res.json(data);
   } catch (err) {
-    res.status(502).json({ error: `Wikipedia is unavailable right now (${err.message})` });
+    sendUpstreamError(res, err);
   }
 });
 

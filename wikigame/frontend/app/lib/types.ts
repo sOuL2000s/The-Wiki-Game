@@ -43,7 +43,35 @@ export interface RoomData {
   aiStartedAt?: number | null;
   finalRanking?: FinalRank[] | null;
   endReason?: string | null;
-  hintMode?: 'heuristic' | 'smart';
+  // Host-controlled lobby settings (all changeable only while the room is waiting).
+  hintMode?: HintMode;
+  roundSeconds: number;
+  hintCost: number;
+  clickCost: number;
+  maxHints: number; // 0 = unlimited
+  startPinned?: boolean;
+  goalPinned?: boolean;
+}
+
+export type HintMode = 'heuristic' | 'smart';
+
+export interface HintResult {
+  ok: boolean;
+  article?: string;
+  hints: string[];
+  advice?: string | null;
+  mode?: 'heuristic' | 'nudge' | 'smart';
+  note?: string | null;
+  cost?: number;
+  message?: string;
+}
+
+export interface RoomSettingsPatch {
+  roundSeconds?: number;
+  hintCost?: number;
+  clickCost?: number;
+  maxHints?: number;
+  hintMode?: HintMode;
 }
 
 export interface ChatMessage {

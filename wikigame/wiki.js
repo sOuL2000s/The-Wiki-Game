@@ -2,9 +2,11 @@
 // Cached, rate-limited client for the Wikipedia APIs.
 //
 // Every outbound request goes through a shared concurrency limiter (to be a
-// polite API citizen) and a small retry policy (429 / 5xx / timeouts). Results
-// are cached in-memory with a TTL, so the solver, hints and article views never
-// fetch the same page twice within a short window.
+// polite API citizen) and a retry policy for 429, 5xx and timeouts. One 429
+// pauses all requests (honouring Retry-After), identical in-flight requests
+// are shared, and callers wait out a bounded retry budget. Results are cached
+// in memory with a TTL; when Wikipedia is unreachable, the last good copy is
+// served instead of an error. Callers only see WikiBusyError after the budget.
 
 const axios = require('axios');
 const cheerio = require('cheerio');
@@ -16,6 +18,15 @@ const USER_AGENT = `WikiRace/2.0 (${CONTACT}) axios`;
 const MAX_CONCURRENT = Math.max(1, parseInt(process.env.WIKI_MAX_CONCURRENT || '6', 10));
 const REQUEST_TIMEOUT_MS = 12000;
 const MAX_BACKLINKS = 1500;
+// Retry policy. A caller waits up to RETRY_BUDGET_MS for Wikipedia to recover
+// before giving up, so a transient 429 never reaches the player as an error.
+const RETRY_BUDGET_MS = parseInt(process.env.WIKI_RETRY_BUDGET_MS || '15000', 10);
+const MAX_ATTEMPTS = 8;
+const BACKOFF_BASE_MS = parseInt(process.env.WIKI_BACKOFF_BASE_MS || '500', 10);
+const BACKOFF_CAP_MS = 8000;
+const MAX_RETRY_AFTER_MS = 60000;
+// Expired cache entries are still served for this long if Wikipedia is unreachable.
+const STALE_EXTRA_MS = 24 * 60 * 60 * 1000;
 
 const FALLBACK_TITLES = ['Fruit', 'Moon', 'Tree', 'Bridge', 'Mountain', 'River', 'Bicycle', 'Piano', 'Volcano', 'Chess'];
 
@@ -78,6 +89,8 @@ async function limited(fn) {
 }
 
 // ---------- TTL + LRU cache ----------
+// Entries stay usable as "stale" for STALE_EXTRA_MS after they expire, so a
+// Wikipedia outage or rate limit can be papered over with the last good copy.
 class TtlCache {
   constructor(maxEntries, ttlMs) {
     this.max = maxEntries;
@@ -85,22 +98,26 @@ class TtlCache {
     this.map = new Map();
   }
 
+  // Fresh values only.
   get(key) {
     const entry = this.map.get(key);
-    if (!entry) return undefined;
-    if (Date.now() > entry.expires) {
-      this.map.delete(key);
-      return undefined;
-    }
-    // refresh recency
+    if (!entry || Date.now() > entry.expires) return undefined;
     this.map.delete(key);
-    this.map.set(key, entry);
+    this.map.set(key, entry); // refresh recency
+    return entry.value;
+  }
+
+  // Fresh or stale (but not older than the stale window).
+  getStale(key) {
+    const entry = this.map.get(key);
+    if (!entry || Date.now() > entry.staleUntil) return undefined;
     return entry.value;
   }
 
   set(key, value) {
+    const now = Date.now();
     this.map.delete(key);
-    this.map.set(key, { value, expires: Date.now() + this.ttl });
+    this.map.set(key, { value, expires: now + this.ttl, staleUntil: now + this.ttl + STALE_EXTRA_MS });
     if (this.map.size > this.max) {
       this.map.delete(this.map.keys().next().value);
     }
@@ -114,33 +131,123 @@ const inLinkCache = new TtlCache(2000, 60 * 60 * 1000);
 const summaryCache = new TtlCache(500, 60 * 60 * 1000);
 const categoryCache = new TtlCache(500, 60 * 60 * 1000);
 
+/**
+ * Cache-first load. If the upstream call fails (after retries), a stale copy is
+ * returned when we have one. `load` returns null for "no such page"; those
+ * results are not cached.
+ */
+async function cachedFetch(cache, key, load) {
+  const hit = cache.get(key);
+  if (hit !== undefined) return hit;
+  let value;
+  try {
+    value = await load();
+  } catch (err) {
+    const stale = cache.getStale(key);
+    if (stale !== undefined) return stale;
+    throw err;
+  }
+  return value == null ? null : cache.set(key, value);
+}
+
+// ---------- Errors ----------
+/** Wikipedia stayed unavailable (rate limited or failing) for the whole retry budget. */
+class WikiBusyError extends Error {
+  constructor(message, retryAfterSec = 10) {
+    super(message);
+    this.name = 'WikiBusyError';
+    this.code = 'WIKI_BUSY';
+    this.retryAfterSec = retryAfterSec;
+  }
+}
+const isBusyError = (err) => !!err && err.code === 'WIKI_BUSY';
+
+// ---------- Rate-limit gate ----------
+// One 429 pauses every request from this server, not only the one that got it.
+// Otherwise dozens of concurrent hints and article loads keep hammering Wikipedia.
+let gateUntil = 0;
+
+function openGate(ms) {
+  const bounded = Math.min(Math.max(0, ms), MAX_RETRY_AFTER_MS);
+  gateUntil = Math.max(gateUntil, Date.now() + bounded);
+}
+
+/** Waits for the gate. Returns false if it would open after `deadline`. */
+async function waitForGate(deadline) {
+  const wait = gateUntil - Date.now();
+  if (wait <= 0) return true;
+  if (Date.now() + wait > deadline) return false;
+  await sleep(wait);
+  return true;
+}
+
+function retryAfterMs(header) {
+  if (header == null || header === '') return null;
+  const secs = Number(header);
+  if (Number.isFinite(secs)) return secs * 1000;
+  const at = Date.parse(header);
+  return Number.isNaN(at) ? null : at - Date.now();
+}
+
+// Exponential backoff with jitter, capped.
+function backoffMs(attempt) {
+  const exp = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** (attempt - 1));
+  return exp * (0.5 + Math.random() / 2);
+}
+
 // ---------- HTTP with retries ----------
 const FATAL_NETWORK_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED']);
+const inflight = new Map(); // identical concurrent requests share one HTTP call
 
-async function wikiGet(url, params = {}) {
-  return limited(async () => {
-    let lastErr = null;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        const res = await axios.get(url, {
-          params,
-          headers: { 'User-Agent': USER_AGENT, 'Api-User-Agent': USER_AGENT },
-          timeout: REQUEST_TIMEOUT_MS,
-          validateStatus: () => true,
-        });
-        if (res.status === 429 || res.status >= 500) {
-          lastErr = new Error(`Wikipedia responded HTTP ${res.status}`);
-        } else {
-          return res.data;
-        }
-      } catch (err) {
-        lastErr = err;
-        if (FATAL_NETWORK_CODES.has(err.code)) break; // no point retrying a dead network
+async function fetchWithRetry(url, params) {
+  const deadline = Date.now() + RETRY_BUDGET_MS;
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    if (!(await waitForGate(deadline))) break;
+    try {
+      const res = await axios.get(url, {
+        params,
+        headers: { 'User-Agent': USER_AGENT, 'Api-User-Agent': USER_AGENT },
+        timeout: REQUEST_TIMEOUT_MS,
+        validateStatus: () => true,
+      });
+      if (res.status === 429 || res.status >= 500) {
+        lastErr = new Error(`Wikipedia responded HTTP ${res.status}`);
+        // Honour Wikipedia's Retry-After, but never retry sooner than our own backoff.
+        const hinted = retryAfterMs(res.headers?.['retry-after']) ?? 0;
+        openGate(Math.max(hinted, backoffMs(attempt)));
+        continue; // the gate handles the wait on the next pass
       }
-      if (attempt < 3) await sleep(300 * attempt * attempt + Math.random() * 150);
+      return res.data;
+    } catch (err) {
+      lastErr = err;
+      if (FATAL_NETWORK_CODES.has(err.code)) break; // no point retrying a dead network
     }
-    throw lastErr || new Error('Wikipedia request failed');
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(backoffMs(attempt), remaining));
+  }
+
+  throw new WikiBusyError(
+    `Wikipedia is busy right now${lastErr ? ` (${lastErr.message})` : ''}. Try again in a moment.`,
+    Math.max(5, Math.ceil(gateUntil > Date.now() ? (gateUntil - Date.now()) / 1000 : 10)),
+  );
+}
+
+// `coalesce` shares identical in-flight requests. Random-article lookups opt out, because
+// two rooms created together must not receive the same article.
+async function wikiGet(url, params = {}, { coalesce = true } = {}) {
+  const key = `${url}?${JSON.stringify(params)}`;
+  if (coalesce) {
+    const existing = inflight.get(key);
+    if (existing) return existing;
+  }
+  const p = limited(() => fetchWithRetry(url, params)).finally(() => {
+    if (coalesce) inflight.delete(key);
   });
+  if (coalesce) inflight.set(key, p);
+  return p;
 }
 
 // ---------- HTML cleaning ----------
@@ -270,22 +377,20 @@ function cleanWikipediaHtml(raw) {
 async function getRendered(title) {
   const key = normalizeTitle(title);
   if (!key) return null;
-  const cached = renderedCache.get(key);
-  if (cached) return cached;
+  return cachedFetch(renderedCache, key, async () => {
+    const data = await wikiGet(WIKI_API, {
+      action: 'parse', page: key, prop: 'text', redirects: 1, mobileformat: 1, format: 'json',
+    });
+    if (!data || data.error || !data.parse || !data.parse.text) return null;
 
-  const data = await wikiGet(WIKI_API, {
-    action: 'parse', page: key, prop: 'text', redirects: 1, mobileformat: 1, format: 'json',
+    const { html, links } = cleanWikipediaHtml(data.parse.text['*']);
+    return {
+      title: normalizeTitle(data.parse.title),
+      pageid: data.parse.pageid,
+      html,
+      links,
+    };
   });
-  if (!data || data.error || !data.parse || !data.parse.text) return null;
-
-  const { html, links } = cleanWikipediaHtml(data.parse.text['*']);
-  const result = {
-    title: normalizeTitle(data.parse.title),
-    pageid: data.parse.pageid,
-    html,
-    links,
-  };
-  return renderedCache.set(key, result);
 }
 
 /**
@@ -296,24 +401,23 @@ async function getRendered(title) {
 async function getOutLinks(title) {
   const key = normalizeTitle(title);
   if (!key) return null;
-  const cached = outLinkCache.get(key);
-  if (cached) return cached;
+  return cachedFetch(outLinkCache, key, async () => {
+    const data = await wikiGet(WIKI_API, { action: 'parse', page: key, prop: 'links', redirects: 1, format: 'json' });
+    if (!data || data.error || !data.parse) return null;
 
-  const data = await wikiGet(WIKI_API, { action: 'parse', page: key, prop: 'links', redirects: 1, format: 'json' });
-  if (!data || data.error || !data.parse) return null;
-
-  const seen = new Set();
-  const links = [];
-  for (const l of data.parse.links || []) {
-    // formatversion=1: `exists` is present (as "") for existing pages and absent for red links.
-    const exists = 'exists' in l ? l.exists !== false : false;
-    if (l.ns !== 0 || !exists) continue;
-    const t = normalizeTitle(l['*']);
-    if (!t || isNonArticleTitle(t) || seen.has(t)) continue;
-    seen.add(t);
-    links.push(t);
-  }
-  return outLinkCache.set(key, { canonicalTitle: normalizeTitle(data.parse.title), links });
+    const seen = new Set();
+    const links = [];
+    for (const l of data.parse.links || []) {
+      // formatversion=1: `exists` is present (as "") for existing pages and absent for red links.
+      const exists = 'exists' in l ? l.exists !== false : false;
+      if (l.ns !== 0 || !exists) continue;
+      const t = normalizeTitle(l['*']);
+      if (!t || isNonArticleTitle(t) || seen.has(t)) continue;
+      seen.add(t);
+      links.push(t);
+    }
+    return { canonicalTitle: normalizeTitle(data.parse.title), links };
+  });
 }
 
 /**
@@ -323,63 +427,62 @@ async function getOutLinks(title) {
 async function getInLinks(title) {
   const key = normalizeTitle(title);
   if (!key) return null;
-  const cached = inLinkCache.get(key);
-  if (cached) return cached;
+  return cachedFetch(inLinkCache, key, async () => {
+    const sources = [];
+    const seen = new Set();
+    let cont = null;
+    for (let page = 0; page < 4; page++) {
+      const params = {
+        action: 'query', list: 'backlinks', bltitle: key, blnamespace: 0,
+        blfilterredir: 'nonredirects', bllimit: 500, format: 'json',
+      };
+      if (cont) params.blcontinue = cont;
+      const data = await wikiGet(WIKI_API, params);
+      if (!data || data.error) return null;
 
-  const sources = [];
-  const seen = new Set();
-  let cont = null;
-  for (let page = 0; page < 4; page++) {
-    const params = {
-      action: 'query', list: 'backlinks', bltitle: key, blnamespace: 0,
-      blfilterredir: 'nonredirects', bllimit: 500, format: 'json',
-    };
-    if (cont) params.blcontinue = cont;
-    const data = await wikiGet(WIKI_API, params);
-    if (!data || data.error) return null;
-
-    for (const b of data.query?.backlinks || []) {
-      const t = normalizeTitle(b.title);
-      if (!seen.has(t) && !isNonArticleTitle(t)) {
-        seen.add(t);
-        sources.push(t);
+      for (const b of data.query?.backlinks || []) {
+        const t = normalizeTitle(b.title);
+        if (!seen.has(t) && !isNonArticleTitle(t)) {
+          seen.add(t);
+          sources.push(t);
+        }
       }
+      cont = data.continue?.blcontinue || null;
+      if (!cont || sources.length >= MAX_BACKLINKS) break;
     }
-    cont = data.continue?.blcontinue || null;
-    if (!cont || sources.length >= MAX_BACKLINKS) break;
-  }
-  return inLinkCache.set(key, { title: key, sources });
+    return { title: key, sources };
+  });
 }
 
 async function getSummary(title) {
   const key = normalizeTitle(title);
   if (!key) return null;
-  const cached = summaryCache.get(key);
-  if (cached) return cached;
-  const data = await wikiGet(`${WIKI_REST}/page/summary/${encodeURIComponent(key)}`);
-  if (!data || data.type === 'disambiguation' || !data.extract) return null;
-  return summaryCache.set(key, data);
+  return cachedFetch(summaryCache, key, async () => {
+    const data = await wikiGet(`${WIKI_REST}/page/summary/${encodeURIComponent(key)}`);
+    if (!data || data.type === 'disambiguation' || !data.extract) return null;
+    return data;
+  });
 }
 
 async function getCategories(title) {
   const key = normalizeTitle(title);
   if (!key) return [];
-  const cached = categoryCache.get(key);
-  if (cached) return cached;
-  const data = await wikiGet(WIKI_API, { action: 'query', titles: key, prop: 'categories', cllimit: 50, format: 'json' });
-  const pages = data?.query?.pages || {};
-  const page = Object.values(pages)[0];
-  const cats = (page?.categories || [])
-    .map((c) => c.title.replace(/^Category:/, '').toLowerCase())
-    .filter((c) => !c.includes('articles') && !c.includes('wikipedia') && !c.includes('webarchive'));
-  return categoryCache.set(key, cats);
+  const cats = await cachedFetch(categoryCache, key, async () => {
+    const data = await wikiGet(WIKI_API, { action: 'query', titles: key, prop: 'categories', cllimit: 50, format: 'json' });
+    const pages = data?.query?.pages || {};
+    const page = Object.values(pages)[0];
+    return (page?.categories || [])
+      .map((c) => c.title.replace(/^Category:/, '').toLowerCase())
+      .filter((c) => !c.includes('articles') && !c.includes('wikipedia') && !c.includes('webarchive'));
+  });
+  return cats || [];
 }
 
 /** A random, reasonably substantial article in the main namespace. */
 async function getRandomArticle() {
   for (let i = 0; i < 8; i++) {
     try {
-      const d = await wikiGet(`${WIKI_REST}/page/random/summary`);
+      const d = await wikiGet(`${WIKI_REST}/page/random/summary`, {}, { coalesce: false });
       if (
         d && d.type === 'standard' && d.title && d.pageid &&
         String(d.extract || '').length >= 60 && !isNonArticleTitle(d.title)
@@ -388,7 +491,7 @@ async function getRandomArticle() {
       }
     } catch (err) {
       console.error('Random article lookup failed:', err.message);
-      break; // network down: stop hammering, use the fallback below
+      break; // Wikipedia still busy after the retry budget: use the fallback below
     }
   }
   const title = FALLBACK_TITLES[Math.floor(Math.random() * FALLBACK_TITLES.length)];
@@ -406,4 +509,6 @@ module.exports = {
   getSummary,
   getCategories,
   getRandomArticle,
+  WikiBusyError,
+  isBusyError,
 };
