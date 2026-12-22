@@ -411,7 +411,7 @@ function GameRoom() {
             <div className="p-6">
               <div className="flex justify-between items-start gap-4 mb-4">
                 <h3 id="goal-title" className="text-2xl font-bold text-slate-800 dark:text-slate-100">{displayTitle(room.goalArticle)}</h3>
-                <button type="button" onClick={() => setGoalOpen(false)} className="p-1 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-full transition-colors" aria-label="Close">
+                <button type="button" onClick={() => setGoalOpen(false)} className="btn btn-icon btn-ghost !h-8 !w-8 rounded-full" aria-label="Close">
                   <X size={24} className="text-slate-500" />
                 </button>
               </div>
@@ -419,9 +419,9 @@ function GameRoom() {
                 <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{goalSummary?.extract || 'Loading summary…'}</p>
               </div>
               <div className="flex gap-3">
-                <button type="button" onClick={() => setGoalOpen(false)} className="flex-1 bg-blue-600 text-white py-3 rounded-xl font-bold hover:bg-blue-700 transition-colors">Got it!</button>
+                <button type="button" onClick={() => setGoalOpen(false)} className="btn btn-primary btn-lg flex-1">Got it!</button>
                 {goalSummary?.content_urls?.desktop?.page && (
-                  <a href={goalSummary.content_urls.desktop.page} target="_blank" rel="noopener noreferrer" className="px-4 flex items-center justify-center bg-slate-100 dark:bg-slate-700 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors" aria-label="Open on Wikipedia">
+                  <a href={goalSummary.content_urls.desktop.page} target="_blank" rel="noopener noreferrer" className="btn btn-lg btn-muted px-4" aria-label="Open on Wikipedia">
                     <ExternalLink size={20} />
                   </a>
                 )}
@@ -438,7 +438,7 @@ function GameRoom() {
               <p className="text-[10px] text-blue-200 uppercase font-black tracking-widest leading-none mb-1">Target goal</p>
               <div className="flex items-center gap-1.5 min-w-0">
                 <h1 className="text-base sm:text-lg md:text-xl font-black text-yellow-300 leading-tight truncate">{displayTitle(room.goalArticle)}</h1>
-                <button type="button" onClick={() => setGoalOpen(true)} className="text-yellow-300 hover:text-white bg-white/10 p-1 rounded shrink-0" aria-label="Goal info" title="Goal info">
+                <button type="button" onClick={() => setGoalOpen(true)} className="btn btn-icon btn-glass shrink-0 !h-7 !w-7 text-yellow-300" aria-label="Goal info" title="Goal info">
                   <Info size={14} />
                 </button>
               </div>
@@ -457,19 +457,19 @@ function GameRoom() {
               <button
                 type="button"
                 onClick={copyInvite}
-                className="hidden sm:flex items-center gap-2 bg-white/10 hover:bg-white/20 px-3 py-2 rounded-xl text-xs font-bold border border-white/20"
+                className="hidden sm:inline-flex btn btn-glass"
                 title="Copy invite link"
               >
                 {copied ? <Check size={14} /> : <Copy size={14} />}
                 Room {roomId}
               </button>
               <ThemeToggle />
-              <button type="button" onClick={leaveWithConfirm} className="bg-white/10 hover:bg-red-500/80 px-3 py-2 rounded-xl font-bold text-xs border border-white/20 uppercase">
+              <button type="button" onClick={leaveWithConfirm} className="btn btn-glass btn-glass-danger uppercase">
                 Exit
               </button>
               <button
                 type="button"
-                className="md:hidden bg-blue-500 p-2 rounded-xl shadow-lg border border-white/20"
+                className="md:hidden btn btn-icon btn-primary shadow-lg"
                 onClick={() => setDrawerOpen((o) => !o)}
                 aria-label={drawerOpen ? 'Close players panel' : 'Open players panel'}
                 aria-expanded={drawerOpen}
@@ -543,11 +543,11 @@ function GameRoom() {
                 placeholder="Type a message…"
                 aria-label="Chat message"
                 maxLength={500}
-                className="flex-1 min-w-0 p-2 border border-slate-300 rounded-l-lg focus:ring-2 focus:ring-blue-500 outline-none dark:bg-slate-600 dark:border-slate-500 dark:text-white text-sm"
+                className="flex-1 min-w-0 h-10 px-3 border border-slate-300 rounded-l-lg focus:ring-2 focus:ring-blue-500 outline-none dark:bg-slate-600 dark:border-slate-500 dark:text-white text-sm"
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
               />
-              <button type="submit" disabled={!chatInput.trim()} className="bg-blue-600 text-white px-3 py-2 rounded-r-lg font-semibold hover:bg-blue-700 disabled:opacity-50 transition-colors" aria-label="Send">
+              <button type="submit" disabled={!chatInput.trim()} className="btn btn-icon btn-primary rounded-l-none rounded-r-lg h-10" aria-label="Send">
                 <Send size={16} />
               </button>
             </form>
@@ -594,7 +594,7 @@ function GameRoom() {
                       ref={searchRef}
                       type="text"
                       placeholder="Search this article (Ctrl+F)"
-                      className="w-full pl-10 pr-24 py-2.5 bg-slate-50 dark:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 rounded-xl focus:border-blue-500 focus:ring-4 focus:ring-blue-100 dark:focus:ring-blue-900/30 outline-none text-sm sm:text-base dark:text-white"
+                      className="w-full h-10 pl-10 pr-24 bg-slate-50 dark:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 rounded-xl focus:border-blue-500 focus:ring-4 focus:ring-blue-100 dark:focus:ring-blue-900/30 outline-none text-sm sm:text-base dark:text-white"
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
                       onKeyDown={(e) => {
@@ -613,10 +613,10 @@ function GameRoom() {
                       </div>
                     )}
                   </div>
-                  <button type="button" onClick={() => stepMatch(-1)} disabled={matchTotal === 0} className="p-2 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-30 border border-slate-200 dark:border-slate-700" aria-label="Previous match">
+                  <button type="button" onClick={() => stepMatch(-1)} disabled={matchTotal === 0} className="btn btn-icon btn-muted" aria-label="Previous match">
                     <ChevronUp size={18} />
                   </button>
-                  <button type="button" onClick={() => stepMatch(1)} disabled={matchTotal === 0} className="p-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-30" aria-label="Next match">
+                  <button type="button" onClick={() => stepMatch(1)} disabled={matchTotal === 0} className="btn btn-icon btn-primary" aria-label="Next match">
                     <ChevronDown size={18} />
                   </button>
                 </div>
@@ -651,8 +651,8 @@ function GameRoom() {
                   <p className="font-bold text-red-600 dark:text-red-400 flex items-center justify-center gap-2"><AlertTriangle size={18} /> Couldn&apos;t load the article</p>
                   <p className="text-sm text-red-700 dark:text-red-300 mt-1">{articleError}</p>
                   <div className="flex flex-wrap justify-center gap-3 mt-4">
-                    <button type="button" onClick={() => setReloadToken((n) => n + 1)} className="inline-flex items-center gap-2 bg-red-600 text-white px-4 py-2 rounded-lg font-semibold hover:bg-red-700"><RotateCcw size={16} /> Retry</button>
-                    <button type="button" onClick={goBack} className="inline-flex items-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-lg font-semibold hover:bg-blue-700"><ArrowLeft size={16} /> Go back</button>
+                    <button type="button" onClick={() => setReloadToken((n) => n + 1)} className="btn btn-danger"><RotateCcw size={16} /> Retry</button>
+                    <button type="button" onClick={goBack} className="btn btn-primary"><ArrowLeft size={16} /> Go back</button>
                   </div>
                 </div>
               )}
@@ -677,7 +677,7 @@ function CenteredMessage({ title, body, action }: { title: string; body: string;
     <div className="flex flex-col items-center justify-center min-h-[100dvh] p-6 text-center bg-slate-50 dark:bg-slate-900">
       <h1 className="text-2xl font-bold text-slate-800 dark:text-slate-100 mb-2">{title}</h1>
       <p className="text-slate-500 dark:text-slate-400 mb-6 max-w-md">{body}</p>
-      <Link href={action.href} className="px-6 py-3 rounded-xl bg-blue-600 text-white font-bold hover:bg-blue-700">{action.label}</Link>
+      <Link href={action.href} className="btn btn-lg btn-primary px-6">{action.label}</Link>
     </div>
   );
 }
@@ -692,7 +692,7 @@ function HintButton({ cooldownUntil, onClick }: { cooldownUntil: number; onClick
       type="button"
       onClick={onClick}
       disabled={!ready}
-      className="bg-amber-400 text-blue-900 px-3 sm:px-4 py-2 rounded-xl font-black text-xs sm:text-sm shadow-lg hover:bg-amber-500 disabled:opacity-60 transition-all uppercase"
+      className="btn btn-amber uppercase"
       title="Costs 50 points"
     >
       Hint (−50)
@@ -777,12 +777,12 @@ function WaitingView({
       </div>
 
       {iAmHost && (
-        <button type="button" onClick={onStart} className="bg-green-500 hover:bg-green-600 text-white px-8 py-3.5 rounded-xl font-black text-base shadow-lg transition-all hover:scale-[1.03] active:scale-[0.98] uppercase">
+        <button type="button" onClick={onStart} className="btn btn-lg btn-success px-8 uppercase">
           Start race
         </button>
       )}
 
-      <button type="button" onClick={onCopy} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-bold hover:bg-blue-700">
+      <button type="button" onClick={onCopy} className="btn btn-primary">
         {copied ? <Check size={16} /> : <Copy size={16} />} {copied ? 'Invite link copied' : `Copy invite (room ${roomId})`}
       </button>
 
@@ -914,11 +914,11 @@ function FinishedView({
 
       <div className="flex flex-col sm:flex-row gap-3 justify-center pt-2">
         {iAmHost && (
-          <button type="button" onClick={onPlayAgain} className="px-8 py-3.5 bg-green-600 text-white rounded-xl font-bold shadow-xl hover:bg-green-700 transition-all hover:-translate-y-0.5">
+          <button type="button" onClick={onPlayAgain} className="btn btn-lg btn-success px-8">
             Play again
           </button>
         )}
-        <button type="button" onClick={onExit} className="px-8 py-3.5 bg-slate-800 dark:bg-slate-700 text-white rounded-xl font-bold shadow-xl hover:bg-slate-900 transition-all hover:-translate-y-0.5 inline-flex items-center justify-center gap-2">
+        <button type="button" onClick={onExit} className="btn btn-lg btn-dark px-8">
           <Home size={18} /> Exit to home
         </button>
       </div>

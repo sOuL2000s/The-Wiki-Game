@@ -33,7 +33,7 @@ export function ThemeToggle({ className = '' }: { className?: string }) {
       onClick={toggle}
       aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
       title={isDark ? 'Light mode' : 'Dark mode'}
-      className={`p-2 rounded-xl border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors ${className}`}
+      className={`btn btn-icon btn-glass ${className}`}
     >
       {isDark ? <Sun size={16} /> : <Moon size={16} />}
     </button>

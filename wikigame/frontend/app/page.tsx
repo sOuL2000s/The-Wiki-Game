@@ -119,7 +119,7 @@ export default function Home() {
                 type="text"
                 autoComplete="off"
                 placeholder="e.g. WikiRacer"
-                className={`w-full p-3.5 rounded-xl bg-white/5 text-white placeholder-white/30 border transition-all outline-none
+                className={`w-full h-12 px-3.5 rounded-xl bg-white/5 text-white placeholder-white/30 border transition-all outline-none
                   ${userError ? 'border-red-400 ring-2 ring-red-400/30' : 'border-white/15 focus:ring-2 focus:ring-blue-400/50'}`}
                 value={username}
                 onChange={(e) => {
@@ -135,7 +135,7 @@ export default function Home() {
                 <div className="flex gap-2 mt-2 flex-wrap items-center">
                   <span className="text-xs text-white/50">Try:</span>
                   {suggestions.map((s) => (
-                    <button key={s} type="button" onClick={() => { setUsername(s); setUserError(null); }} className="text-xs px-2 py-1 rounded-full bg-white/5 border border-white/10 hover:bg-white/10 text-white/70 hover:text-white transition-colors">
+                    <button key={s} type="button" onClick={() => { setUsername(s); setUserError(null); }} className="btn btn-chip btn-glass text-white/70">
                       {s}
                     </button>
                   ))}
@@ -153,7 +153,7 @@ export default function Home() {
                   inputMode="numeric"
                   autoComplete="off"
                   placeholder="3–10 digits"
-                  className={`flex-1 min-w-0 p-3.5 rounded-xl bg-white/5 text-white placeholder-white/30 border transition-all outline-none
+                  className={`flex-1 min-w-0 h-12 px-3.5 rounded-xl bg-white/5 text-white placeholder-white/30 border transition-all outline-none
                     ${roomError ? 'border-red-400 ring-2 ring-red-400/30' : 'border-white/15 focus:ring-2 focus:ring-blue-400/50'}`}
                   value={room}
                   onChange={(e) => {
@@ -165,7 +165,7 @@ export default function Home() {
                   aria-invalid={!!roomError}
                   aria-describedby="room-error"
                 />
-                <button type="button" onClick={randomRoom} className="px-4 rounded-xl bg-white/10 border border-white/15 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-2" title="Generate a random room code">
+                <button type="button" onClick={randomRoom} className="btn btn-lg btn-glass px-4" title="Generate a random room code">
                   <Dices size={18} aria-hidden="true" />
                   <span className="hidden sm:inline text-sm font-semibold">Random</span>
                   <span className="sr-only sm:hidden">Random room code</span>
@@ -178,7 +178,7 @@ export default function Home() {
             <button
               type="submit"
               disabled={!canSubmit}
-              className="w-full py-3.5 rounded-xl font-bold text-white transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed bg-gradient-to-r from-blue-500 to-purple-500 hover:shadow-lg hover:shadow-blue-500/30"
+              className="btn btn-gradient btn-lg btn-block"
             >
               <span className="flex items-center justify-center gap-2">
                 {isJoining ? (
@@ -207,7 +207,7 @@ function ServerBadge({ state }: { state: ServerState }) {
   } as const;
   const m = map[state];
   return (
-    <span role="status" className="hidden sm:inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/10 border border-white/15 text-xs font-semibold text-white/80">
+    <span role="status" className="hidden sm:inline-flex h-10 items-center gap-2 px-4 rounded-full bg-white/10 border border-white/15 text-xs font-semibold text-white/80">
       <span className={`w-2 h-2 rounded-full ${m.dot}`} aria-hidden="true" />
       {m.label}
     </span>

@@ -691,3 +691,62 @@ body {
     linear-gradient(90deg, rgba(59, 130, 246, 0.03) 1px, transparent 1px);
   background-size: 20px 20px;
 }
+/* ======================================== */
+/* BUTTON SYSTEM                            */
+/* One base + size + variant set so every  */
+/* button on the site has the same rhythm.  */
+/* Lives in @layer components so Tailwind   */
+/* utilities (hidden, md:flex, ...) win.    */
+/* ======================================== */
+@layer components {
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    height: 2.5rem;
+    padding: 0 0.875rem;
+    border: 1px solid transparent;
+    border-radius: 0.75rem;
+    font-size: 0.8125rem;
+    font-weight: 700;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease, opacity 0.15s ease;
+  }
+  .btn:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn:not(:disabled):active { transform: scale(0.97); }
+
+  /* Sizes */
+  .btn-sm { height: 2rem; padding: 0 0.625rem; font-size: 0.75rem; border-radius: 0.625rem; }
+  .btn-lg { height: 3rem; padding: 0 1.25rem; font-size: 0.9375rem; border-radius: 0.875rem; }
+  .btn-icon { width: 2.5rem; padding: 0; }
+  .btn-chip { height: 1.75rem; padding: 0 0.75rem; font-size: 0.75rem; border-radius: 9999px; }
+  .btn-block { width: 100%; }
+
+  /* Variants */
+  .btn-primary { background: #2563eb; color: #fff; }
+  .btn-primary:not(:disabled):hover { background: #1d4ed8; }
+  .btn-success { background: #16a34a; color: #fff; }
+  .btn-success:not(:disabled):hover { background: #15803d; }
+  .btn-danger { background: #dc2626; color: #fff; }
+  .btn-danger:not(:disabled):hover { background: #b91c1c; }
+  .btn-dark { background: #1e293b; color: #fff; }
+  .btn-dark:not(:disabled):hover { background: #0f172a; }
+  .btn-gradient { background: linear-gradient(90deg, #3b82f6, #8b5cf6); color: #fff; }
+  .btn-gradient:not(:disabled):hover { box-shadow: 0 10px 25px -8px rgba(59, 130, 246, 0.5); }
+  .btn-amber { background: #fbbf24; color: #1e3a8a; box-shadow: 0 6px 14px -6px rgba(251, 191, 36, 0.7); }
+  .btn-amber:not(:disabled):hover { background: #f59e0b; }
+  .btn-glass { background: rgba(255, 255, 255, 0.1); color: #fff; border-color: rgba(255, 255, 255, 0.2); }
+  .btn-glass:not(:disabled):hover { background: rgba(255, 255, 255, 0.2); }
+  .btn-glass-danger:not(:disabled):hover { background: rgba(239, 68, 68, 0.8); }
+  .btn-muted { background: #f1f5f9; color: #475569; border-color: #e2e8f0; }
+  .btn-muted:not(:disabled):hover { background: #e2e8f0; }
+  .dark .btn-muted { background: #1e293b; color: #cbd5e1; border-color: #334155; }
+  .dark .btn-muted:not(:disabled):hover { background: #334155; }
+  .btn-ghost { background: transparent; color: inherit; }
+  .btn-ghost:not(:disabled):hover { background: rgba(148, 163, 184, 0.15); }
+}
