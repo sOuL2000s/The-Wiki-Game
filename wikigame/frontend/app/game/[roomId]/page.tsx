@@ -350,6 +350,8 @@ function GameRoom() {
 
   const retryAi = () => socket?.emit('solverRetry', { roomId });
 
+  const setHintMode = (mode: 'heuristic' | 'smart') => socket?.emit('setHintMode', { roomId, mode });
+
   const copyInvite = async () => {
     const url = `${window.location.origin}/?room=${roomId}`;
     try {
@@ -566,6 +568,7 @@ function GameRoom() {
               copied={copied}
               onCopy={copyInvite}
               roomId={roomId}
+              onSetHintMode={setHintMode}
             />
           )}
 
@@ -745,8 +748,13 @@ function Banner({ tone, children, onDismiss }: { tone: 'red' | 'amber'; children
   );
 }
 
+const HINT_OPTIONS: { value: 'heuristic' | 'smart'; label: string; help: string }[] = [
+  { value: 'heuristic', label: 'Nudge', help: 'Points toward a related link (cheaper to reason about)' },
+  { value: 'smart', label: 'Best next click', help: 'Reveals the shortest path’s next link' },
+];
+
 function WaitingView({
-  room, iAmHost, onStart, onRetryAi, copied, onCopy, roomId,
+  room, iAmHost, onStart, onRetryAi, copied, onCopy, roomId, onSetHintMode,
 }: {
   room: RoomData;
   iAmHost: boolean;
@@ -755,7 +763,10 @@ function WaitingView({
   copied: boolean;
   onCopy: () => void;
   roomId: string;
+  onSetHintMode: (mode: 'heuristic' | 'smart') => void;
 }) {
+  const hintMode = room.hintMode ?? 'heuristic';
+  const hintLabel = HINT_OPTIONS.find((o) => o.value === hintMode)?.label ?? 'Nudge';
   const playerCount = Object.keys(room.players).length;
   return (
     <div className="flex flex-col items-center justify-center min-h-full p-6 text-center max-w-2xl mx-auto gap-5">
@@ -785,6 +796,35 @@ function WaitingView({
       <button type="button" onClick={onCopy} className="btn btn-primary">
         {copied ? <Check size={16} /> : <Copy size={16} />} {copied ? 'Invite link copied' : `Copy invite (room ${roomId})`}
       </button>
+
+      <div className="w-full rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-950/30 px-5 py-4">
+        <p className="text-[10px] uppercase font-black tracking-widest text-amber-600 mb-2">Hints for this room</p>
+        {iAmHost ? (
+          <>
+            <div role="radiogroup" aria-label="Hint style" className="inline-flex rounded-xl bg-white dark:bg-slate-800 p-1 border border-amber-200 dark:border-amber-800 gap-1">
+              {HINT_OPTIONS.map((o) => (
+                <button
+                  key={o.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={hintMode === o.value}
+                  onClick={() => onSetHintMode(o.value)}
+                  className={`btn btn-sm ${hintMode === o.value ? 'btn-amber' : 'btn-ghost'}`}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
+              {HINT_OPTIONS.find((o) => o.value === hintMode)?.help}. Each hint costs 50 points.
+            </p>
+          </>
+        ) : (
+          <p className="text-sm text-slate-600 dark:text-slate-300">
+            <span className="font-bold">{hintLabel}</span>: {HINT_OPTIONS.find((o) => o.value === hintMode)?.help}. Each hint costs 50 points.
+          </p>
+        )}
+      </div>
 
       <div className="rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/30 px-5 py-3">
         <p className="text-[10px] uppercase font-black tracking-widest text-indigo-500 mb-1">AI benchmark</p>

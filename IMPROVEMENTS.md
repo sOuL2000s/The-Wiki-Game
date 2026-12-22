@@ -39,7 +39,7 @@
 - Light/dark theme toggle, following the system preference on first visit.
 - Server status badge on the home page, and a `/health` endpoint.
 - Reconnect banner.
-- Optional `HINT_MODE=smart` (hint = the solver's next click).
+- Per-room hint style chosen by the host in the lobby (Nudge or Best next click).
 - Backend test suite: 8 solver unit tests and 5 end-to-end tests against an in-memory Wikipedia.
 
 ## Suggested next steps
@@ -49,7 +49,7 @@
 4. **Replays**: store each room's click history and replay it after the round.
 5. **Real storage**: move room state to Redis (live) and Postgres (history) once you run several instances.
 6. **Rate limiting** on `/api/article` and `/api/wiki-summary`, and a cache-control header.
-7. **Hint tuning**: score hints by path distance, and let hosts pick the hint mode per room.
+7. **Hint tuning**: score hints by path distance and tune the penalty.
 8. **Accessibility**: keyboard navigation of links, an ARIA live region for race events, and a reduced-motion setting for confetti.
 9. **Observability**: structured logs and error reporting (for example Sentry) on both client and server.
 10. **Content safety**: make sure goal articles are not disambiguation or list pages, and add an opt-out for sensitive topics.

@@ -221,6 +221,50 @@ test('hints: heuristic next-step suggestion costs points and is rate limited', a
   assert.equal(check.players[dave.id].hintCount, 1);
 });
 
+test('hint mode is chosen per room by the host, validated, and locked during a race', async () => {
+  const erin = await connect('erin');
+  const frank = await connect('frank');
+  const joined = waitFor(erin, 'roomUpdate', (r) => r.players[erin.id]);
+  erin.emit('joinRoom', { roomId: '55555', username: 'Erin' });
+  let room = await joined;
+  assert.equal(room.hintMode, 'heuristic', 'default comes from HINT_MODE (heuristic here)');
+
+  const fj = waitFor(frank, 'roomUpdate', (r) => r.players[frank.id]);
+  frank.emit('joinRoom', { roomId: '55555', username: 'Frank' });
+  await fj;
+
+  // A non-host cannot change it.
+  frank.emit('setHintMode', { roomId: '55555', mode: 'smart' });
+  await sleep(200);
+  room = await snapshot(erin, '55555', 'Erin');
+  assert.equal(room.hintMode, 'heuristic');
+
+  // Invalid values are ignored.
+  erin.emit('setHintMode', { roomId: '55555', mode: 'cheat' });
+  await sleep(200);
+  room = await snapshot(erin, '55555', 'Erin');
+  assert.equal(room.hintMode, 'heuristic');
+
+  // Host switches to smart; everyone sees it.
+  const changed = waitFor(frank, 'roomUpdate', (r) => r.hintMode === 'smart');
+  erin.emit('setHintMode', { roomId: '55555', mode: 'smart' });
+  await changed;
+
+  // Start and check smart hints return the solver's next click.
+  const playingP = waitFor(erin, 'roomUpdate', (r) => r.status === 'playing');
+  erin.emit('startGame', { roomId: '55555' });
+  await playingP;
+  const reply = waitFor(erin, 'hintResult');
+  erin.emit('requestHint', { roomId: '55555' });
+  assert.deepEqual((await reply).hints, ['Mid']);
+
+  // Mid-race the mode cannot change.
+  erin.emit('setHintMode', { roomId: '55555', mode: 'heuristic' });
+  await sleep(200);
+  room = await snapshot(erin, '55555', 'Erin');
+  assert.equal(room.hintMode, 'smart');
+});
+
 test('HTTP article endpoint returns cleaned, clickable HTML', async () => {
   const res = await fetch(`${URL}/api/article?title=${encodeURIComponent('Mid')}`);
   assert.equal(res.status, 200);

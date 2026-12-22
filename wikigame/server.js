@@ -19,7 +19,8 @@ const ROUND_DURATION_MS = parseInt(process.env.ROUND_DURATION_MS || `${5 * 60 * 
 const DISCONNECT_GRACE_MS = parseInt(process.env.DISCONNECT_GRACE_MS || '120000', 10);
 const SOLVER_TIMEOUT_MS = parseInt(process.env.SOLVER_TIMEOUT_MS || '35000', 10);
 const CLOSENESS_TIMEOUT_MS = 6000;
-const HINT_MODE = process.env.HINT_MODE === 'smart' ? 'smart' : 'heuristic';
+const DEFAULT_HINT_MODE = process.env.HINT_MODE === 'smart' ? 'smart' : 'heuristic';
+const HINT_MODES = ['heuristic', 'smart'];
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'rooms-data.json');
 const ROOM_IDLE_PRUNE_MS = 6 * 60 * 60 * 1000;
 const HINT_COOLDOWN_MS = 2000;
@@ -92,6 +93,7 @@ function newRoomState({ start, goal }) {
     solverToken: 0,
     roundId: 0,
     busy: false,
+    hintMode: DEFAULT_HINT_MODE,
     lastActivity: new Date(),
   };
 }
@@ -182,6 +184,7 @@ function loadRoomsFromDisk() {
     room.solverToken = room.solverToken || 0;
     room.roundId = room.roundId || 0;
     room.busy = false;
+    room.hintMode = HINT_MODES.includes(room.hintMode) ? room.hintMode : DEFAULT_HINT_MODE;
     room.players = room.players || {};
 
     for (const socketId of Object.keys(room.players)) {
@@ -413,8 +416,8 @@ async function heuristicHints(current, goal) {
   return ['Try navigating to a more general topic first.'];
 }
 
-async function computeHints(current, goal) {
-  if (HINT_MODE === 'smart') {
+async function computeHints(current, goal, mode) {
+  if (mode === 'smart') {
     const sol = await solvePath(current, goal, wikiApi, { timeoutMs: 8000, maxAttempts: 2 }).catch(() => null);
     if (sol && sol.found && sol.path.length > 1) return [sol.path[1]];
   }
@@ -613,6 +616,18 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Host picks the hint style for the room. Only while the lobby is open, so a round is never re-scored mid-race.
+  on(socket, 'setHintMode', (payload) => {
+    const room = roomForSocket(socket, payload?.roomId);
+    const mode = payload?.mode;
+    if (!room || room.hostId !== socket.id || room.status !== 'waiting') return;
+    if (!HINT_MODES.includes(mode)) return;
+    room.hintMode = mode;
+    touch(room);
+    scheduleSave();
+    broadcastRoom(socket.data.roomId);
+  });
+
   on(socket, 'solverRetry', (payload) => {
     const room = roomForSocket(socket, payload?.roomId);
     if (!room || room.aiSolving) return;
@@ -662,7 +677,7 @@ io.on('connection', (socket) => {
     scheduleSave();
     broadcastRoom(roomId);
 
-    const hints = await computeHints(player.currentArticle, room.goalArticle);
+    const hints = await computeHints(player.currentArticle, room.goalArticle, room.hintMode);
     socket.emit('hintResult', { hints });
   });
 

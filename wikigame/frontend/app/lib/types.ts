@@ -43,6 +43,7 @@ export interface RoomData {
   aiStartedAt?: number | null;
   finalRanking?: FinalRank[] | null;
   endReason?: string | null;
+  hintMode?: 'heuristic' | 'smart';
 }
 
 export interface ChatMessage {

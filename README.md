@@ -11,7 +11,7 @@ A multiplayer web game where players race from a starting Wikipedia article to a
 - **Real-time multiplayer rooms** over Socket.IO, with invite links and random room codes.
 - **Validated navigation**: the server checks that every click is a real link on the page you're viewing.
 - **AI benchmark**: a bidirectional solver finds the optimal click path for every round, usually in a few seconds. Every hop is verified against the rendered page.
-- **Hints**: heuristic next-step suggestions (or the solver's next click with `HINT_MODE=smart`), costing 50 points each.
+- **Hints**: each costs 50 points. The host picks the style for the room in the lobby: **Nudge** (a related link) or **Best next click** (the shortest path's next link). The `HINT_MODE` environment variable sets the default.
 - **Live leaderboard** with clicks, score, hints, and current article for every racer.
 - **Reconnect support**: a dropped player can rejoin under the same name within the grace period.
 - **Room chat**, in-article search (Ctrl+F), light and dark themes, and a responsive layout for phones.
