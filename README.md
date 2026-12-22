@@ -1,6 +1,6 @@
-# 🌐 The Wiki Game
+# 🌐 The Wiki Game (WikiRace)
 
-A fast-paced, multiplayer web game where players race to navigate from a starting Wikipedia article to a target article using only internal links.
+A multiplayer web game where players race from a starting Wikipedia article to a target article, using only the links inside articles.
 
 ### 🎮 [Play the Live Demo](https://the-wiki-game.netlify.app/)
 
@@ -8,97 +8,95 @@ A fast-paced, multiplayer web game where players race to navigate from a startin
 
 ## 🚀 Features
 
-- **Real-time Multiplayer**: Create private rooms and compete with friends using Socket.io.
-- **Dynamic Content**: Fetches live articles directly from Wikipedia.
-- **Optimized Reading**: Custom-cleaned Wikipedia pages that remove distractions (sidebars, ads, etc.) while keeping essential links and images.
-- **Smart Hint System**: Stuck? Get AI-powered hints based on semantic overlap and article backlinks.
-- **Live Leaderboard**: Track your opponents' progress, click counts, and current location in real-time.
-- **Persistence**: Game rooms and states are saved, allowing players to reconnect if they lose their connection.
-- **In-game Chat**: Coordinate or trash-talk with other players in your room.
+- **Real-time multiplayer rooms** over Socket.IO, with invite links and random room codes.
+- **Validated navigation**: the server checks that every click is a real link on the page you're viewing.
+- **AI benchmark**: a bidirectional solver finds the optimal click path for every round, usually in a few seconds. Every hop is verified against the rendered page.
+- **Hints**: heuristic next-step suggestions (or the solver's next click with `HINT_MODE=smart`), costing 50 points each.
+- **Live leaderboard** with clicks, score, hints, and current article for every racer.
+- **Reconnect support**: a dropped player can rejoin under the same name within the grace period.
+- **Room chat**, in-article search (Ctrl+F), light and dark themes, and a responsive layout for phones.
 
 ---
 
 ## 🛠️ Tech Stack
 
-### Frontend
-- **Framework**: [Next.js 15](https://nextjs.org/) (App Router)
-- **Library**: [React 19](https://react.dev/)
-- **Styling**: [Tailwind CSS 4](https://tailwindcss.com/)
-- **Icons**: [Lucide React](https://lucide.dev/)
-- **Real-time**: [Socket.io Client](https://socket.io/docs/v4/client-api/)
-
-### Backend
-- **Runtime**: [Node.js](https://nodejs.org/)
-- **Framework**: [Express](https://expressjs.com/)
-- **Real-time**: [Socket.io](https://socket.io/)
-- **Web Scraping/Parsing**: [Cheerio](https://cheerio.js.org/) & [Axios](https://axios-http.com/)
-- **Persistence**: Local JSON-based storage with auto-backup.
+**Frontend:** Next.js 16 (App Router), React 19, Tailwind CSS 4, Socket.IO client, Mark.js, Lucide icons.
+**Backend:** Node.js 18+, Express, Socket.IO, Axios, Cheerio.
 
 ---
 
-## 📦 Installation & Setup
+## 📦 Setup
 
-### Prerequisites
-- Node.js (v18 or higher)
-- npm or yarn
+### Backend (`wikigame/`)
 
-### 1. Clone the Repository
-```bash
-git clone https://github.com/sOuL2000s/The-Wiki-Game.git
-cd The-Wiki-Game
-```
-
-### 2. Setup Backend
 ```bash
 cd wikigame
+cp .env.example .env        # optional; all settings have defaults
 npm install
-npm start
+npm start                   # http://localhost:3001
+npm test                    # solver unit tests + end-to-end server tests (offline)
 ```
-The server will start on `http://localhost:3001` (or the port specified in your environment).
 
-### 3. Setup Frontend
+### Frontend (`wikigame/frontend/`)
+
 ```bash
 cd wikigame/frontend
+cp .env.example .env.local  # set NEXT_PUBLIC_BACKEND_URL to your backend
 npm install
-npm run dev
+npm run dev                 # http://localhost:3000
+npm run build && npm start  # production build
 ```
-The frontend will be available at `http://localhost:3000`.
+
+`NEXT_PUBLIC_BACKEND_URL` is required in production. `NEXT_PUBLIC_SOCKET_URL` is also accepted for backwards compatibility.
+
+### Deployment checklist
+
+1. Deploy the backend (Render, Railway, Fly.io, etc.). Set `CORS_ORIGIN` to your frontend URL.
+2. Deploy the frontend (Netlify/Vercel). Set `NEXT_PUBLIC_BACKEND_URL` to the backend's public URL and rebuild.
+3. Set `WIKI_CONTACT` on the backend to a real contact URL or email, as Wikipedia's API guidelines ask.
+4. Open the frontend: the home page shows **Server online** when the backend is reachable.
 
 ---
 
 ## 📖 How to Play
 
-1. **Create a Room**: Enter your name and create a new game room.
-2. **Invite Friends**: Share the Room ID with your friends.
-3. **Start the Race**: The host clicks "Start Game". Everyone starts at the same random Wikipedia article.
-4. **Navigate**: Click on blue links within the article to move to other pages.
-5. **Win**: Be the first to reach the target article!
+1. Enter a racer name and a room code, or press **Random** for a new code.
+2. Share the room (the **Copy invite** button creates a link that pre-fills the code).
+3. The host presses **Start race**. Everyone starts at the same article.
+4. Click blue links to move. Reach the goal first, or with the fewest clicks when time runs out.
+5. Racers who take more clicks than the leader are eliminated.
 
 ---
 
-## 🛠️ Development
+## 🧭 Project structure
 
-### Project Structure
-- `wikigame/server.js`: Main entry point for the Node.js server. Handles socket events, Wikipedia API fetching, and game logic.
-- `wikigame/frontend/app/`: Next.js app directory containing the game UI and logic.
-- `wikigame/rooms-data.json`: Local storage for active game sessions.
-
-### Environment Variables
-For the frontend, create a `.env` file in `wikigame/frontend/`:
-```env
-NEXT_PUBLIC_SOCKET_URL=http://localhost:3001
 ```
+wikigame/
+├── server.js            Socket.IO room logic, validation, persistence, HTTP API
+├── wiki.js              Cached, rate-limited Wikipedia client and HTML cleaner
+├── solver.js            Bidirectional shortest-path solver (edge-verified)
+├── test/
+│   ├── solver.test.js   Solver unit tests (in-memory graph)
+│   ├── fake-wiki.js     In-memory Wikipedia used by the end-to-end test
+│   └── e2e.test.js      Full server tests over Socket.IO
+└── frontend/app/
+    ├── page.tsx                 Home: name, room code, invite links, server status
+    ├── game/[roomId]/page.tsx   Game room: article view, standings, AI status, chat
+    ├── components/              LoadingScreen, GameWidgets, ThemeToggle
+    └── lib/                     Config, shared types
+```
+
+---
+
+## 🧪 Testing
+
+- `npm test` (in `wikigame/`) runs 13 backend tests with no network access. They use a fake Wikipedia, so they're deterministic.
+- The frontend was checked with TypeScript, ESLint, a production build, and browser end-to-end runs (desktop, mobile, and two players).
 
 ---
 
 ## 📄 License
 
-This project is licensed under the MIT License.
+MIT License.
 
-## 🤝 Contributing
-
-Contributions are welcome! Feel free to open an issue or submit a pull request.
-
----
-
-**Built with ❤️ by [sOuL2000s](https://github.com/sOuL2000s)**
+**Built with ❤️ by [sOuL2000s](https://github.com/sOuL2000s)**. Wikipedia content is available under CC BY-SA; please keep attribution if you redistribute article text.

@@ -1,965 +1,771 @@
-// server.js
+'use strict';
+// WikiRace game server: Express for article data, Socket.IO for rooms.
+
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
-const axios = require('axios');
 const cors = require('cors');
-const cheerio = require('cheerio');
 const fs = require('fs');
 const path = require('path');
+const wiki = require('./wiki');
+const { solvePath } = require('./solver');
 
-const app = express();
-app.use(cors());
-const server = http.createServer(app);
-const io = new Server(server, {
-    cors: { origin: "*" }
-});
-
-const wikiHeaders = {
-    'User-Agent': 'WikiRaceGame/1.0 (contact: your-email@example.com) Axios/1.0'
-};
-
-// ---------- Game timing & AI solver ----------
+// ---------- Configuration ----------
+const PORT = parseInt(process.env.PORT || '3001', 10);
+const CORS_ORIGIN = process.env.CORS_ORIGIN && process.env.CORS_ORIGIN !== '*'
+  ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean)
+  : '*';
 const ROUND_DURATION_MS = parseInt(process.env.ROUND_DURATION_MS || `${5 * 60 * 1000}`, 10);
-const SOLVER_MAX_DEPTH = 6;              // hard cap on hops
-const SOLVER_MAX_LINKS_PER_NODE = 300;   // cap fan-out (major links only)
-const SOLVER_NODE_BUDGET = 4000;         // stop expanding after N article fetches
-const SOLVER_TIMEOUT_MS = 90 * 1000;     // wall clock cap
-const SOLVER_LAYER_DELAY_MS = 60;        // gentle pacing
-const CLOSENESS_PROBE_TIMEOUT_MS = 1500; // per-player remaining-distance probe
+const DISCONNECT_GRACE_MS = parseInt(process.env.DISCONNECT_GRACE_MS || '120000', 10);
+const SOLVER_TIMEOUT_MS = parseInt(process.env.SOLVER_TIMEOUT_MS || '35000', 10);
+const CLOSENESS_TIMEOUT_MS = 6000;
+const HINT_MODE = process.env.HINT_MODE === 'smart' ? 'smart' : 'heuristic';
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'rooms-data.json');
+const ROOM_IDLE_PRUNE_MS = 6 * 60 * 60 * 1000;
+const HINT_COOLDOWN_MS = 2000;
+const MAX_TITLE_LEN = 300;
+const MAX_CHAT_LEN = 500;
+const ROOM_ID_RE = /^[0-9]{3,10}$/;
+const USERNAME_RE = /^[a-zA-Z0-9]{3,15}$/;
 
-// ---------- Persistence ----------
-const DATA_FILE = path.join(__dirname, 'rooms-data.json');
-const DISCONNECT_GRACE_MS = 120000;
-const AUTO_SAVE_INTERVAL = 10000;
+process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err));
 
-let saveTimeout = null;
+// ---------- Input helpers ----------
+const sanitizeRoomId = (v) => (typeof v === 'string' && ROOM_ID_RE.test(v) ? v : null);
+const sanitizeUsername = (v) => (typeof v === 'string' && USERNAME_RE.test(v) ? v : null);
+const sanitizeTitle = (v) => {
+  if (typeof v !== 'string') return null;
+  const t = wiki.normalizeTitle(v);
+  return t && t.length <= MAX_TITLE_LEN ? t : null;
+};
+const isRoundOver = (room) => !!room.roundEndsAt && Date.now() >= room.roundEndsAt;
+
+// ---------- Room state ----------
 const rooms = loadRoomsFromDisk();
+const pendingRooms = new Map();   // roomId -> Promise, guards concurrent creation
+const hintCooldown = new Map();   // socket.id -> last hint timestamp
+const chatTimes = new Map();      // socket.id -> recent chat timestamps
 
-// --- Helpers ---
-function normalizeTitle(t) {
-    return String(t || '').replace(/_/g, ' ').trim();
+function touch(room) {
+  room.lastActivity = new Date();
 }
 
-function getCleanRoomData(room) {
-    if (!room) return null;
-    return {
-        ...room,
-        lastActivity: room.lastActivity ? room.lastActivity.toISOString() : null,
-        players: Object.fromEntries(
-            Object.entries(room.players).map(([id, p]) => {
-                const { disconnectTimer, ...cleanPlayer } = p;
-                return [id, cleanPlayer];
-            })
-        )
-    };
+function cleanRoom(room) {
+  if (!room) return null;
+  const { players, solverToken, roundId, busy, ...rest } = room;
+  return {
+    ...rest,
+    lastActivity: room.lastActivity ? new Date(room.lastActivity).toISOString() : null,
+    players: Object.fromEntries(
+      Object.entries(players).map(([id, p]) => {
+        const { disconnectTimer, ...clean } = p;
+        return [id, clean];
+      })
+    ),
+  };
 }
+
+function broadcastRoom(roomId) {
+  const room = rooms[roomId];
+  if (room) io.to(roomId).emit('roomUpdate', cleanRoom(room));
+}
+
+function systemMessage(roomId, message) {
+  io.to(roomId).emit('chatMessage', { username: 'System', message, timestamp: Date.now() });
+}
+
+function newRoomState({ start, goal }) {
+  return {
+    players: {},
+    startArticle: start.title,
+    goalArticle: goal.title,
+    goalPageId: goal.pageid ?? null,
+    status: 'waiting',
+    hostId: null,
+    startTime: null,
+    roundEndsAt: null,
+    endReason: null,
+    finalRanking: null,
+    aiSolution: null,
+    aiSolving: false,
+    aiStartedAt: null,
+    solverToken: 0,
+    roundId: 0,
+    busy: false,
+    lastActivity: new Date(),
+  };
+}
+
+async function pickStartAndGoal() {
+  const start = await wiki.getRandomArticle();
+  let goal = await wiki.getRandomArticle();
+  for (let i = 0; i < 5 && wiki.sameTitle(start.title, goal.title); i++) {
+    goal = await wiki.getRandomArticle();
+  }
+  return { start, goal };
+}
+
+// Creates a room exactly once even if several players join it at the same moment.
+function ensureRoom(roomId) {
+  if (rooms[roomId]) return Promise.resolve(rooms[roomId]);
+  if (!pendingRooms.has(roomId)) {
+    const p = pickStartAndGoal()
+      .then((pair) => {
+        if (!rooms[roomId]) {
+          rooms[roomId] = newRoomState(pair);
+          startSolver(roomId);
+          scheduleSave();
+        }
+        return rooms[roomId];
+      })
+      .finally(() => pendingRooms.delete(roomId));
+    pendingRooms.set(roomId, p);
+  }
+  return pendingRooms.get(roomId);
+}
+
+// ---------- Persistence (atomic writes, debounced) ----------
+let saveTimer = null;
+let dirty = false;
+let lastBackupAt = 0;
 
 function scheduleSave() {
-    if (saveTimeout) clearTimeout(saveTimeout);
-    saveTimeout = setTimeout(saveRoomsToDisk, 1500);
+  dirty = true;
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    saveNow();
+  }, 1000);
 }
 
-function saveRoomsToDisk() {
-    try {
-        const serializable = {};
-        for (const [roomId, room] of Object.entries(rooms)) {
-            serializable[roomId] = getCleanRoomData(room);
-        }
-        fs.writeFileSync(DATA_FILE, JSON.stringify(serializable, null, 2), 'utf8');
-        const backupFile = DATA_FILE.replace('.json', '-backup.json');
-        fs.writeFileSync(backupFile, JSON.stringify(serializable, null, 2), 'utf8');
-    } catch (err) {
-        console.error("Failed to save rooms to disk:", err.message);
+function saveNow() {
+  if (!dirty) return;
+  dirty = false;
+  try {
+    const data = {};
+    for (const [roomId, room] of Object.entries(rooms)) data[roomId] = cleanRoom(room);
+    const tmp = `${DATA_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+    if (fs.existsSync(DATA_FILE) && Date.now() - lastBackupAt > 10 * 60 * 1000) {
+      fs.copyFileSync(DATA_FILE, DATA_FILE.replace(/\.json$/, '-backup.json'));
+      lastBackupAt = Date.now();
     }
-}
-
-function removePlayerFromRoom(roomId, socketId) {
-    const room = rooms[roomId];
-    if (!room || !room.players[socketId]) return;
-
-    const username = room.players[socketId].username;
-    if (room.players[socketId].disconnectTimer) {
-        clearTimeout(room.players[socketId].disconnectTimer);
-    }
-    delete room.players[socketId];
-
-    if (room.hostId === socketId) {
-        const remainingPlayerIds = Object.keys(room.players);
-        room.hostId = remainingPlayerIds.length > 0 ? remainingPlayerIds[0] : null;
-    }
-
-    if (Object.keys(room.players).length === 0) {
-        delete rooms[roomId];
-        console.log(`Room ${roomId} is now empty and deleted.`);
-        scheduleSave();
-        return;
-    }
-
-    room.lastActivity = new Date();
-    io.to(roomId).emit('roomUpdate', getCleanRoomData(room));
-    io.to(roomId).emit('chatMessage', { username: 'System', message: `${username} has left the room.`, timestamp: Date.now() });
-    scheduleSave();
+    fs.renameSync(tmp, DATA_FILE);
+  } catch (err) {
+    dirty = true;
+    console.error('Failed to save rooms:', err.message);
+  }
 }
 
 function loadRoomsFromDisk() {
-    try {
-        if (fs.existsSync(DATA_FILE)) {
-            const data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-            for (const [roomId, room] of Object.entries(data)) {
-                if (room.lastActivity) room.lastActivity = new Date(room.lastActivity);
-                if (room.roundEndsAt === undefined) room.roundEndsAt = null;
-                if (room.aiSolution === undefined) room.aiSolution = null;
-                if (room.aiSolving === undefined) room.aiSolving = false;
-                if (room.finalRanking === undefined) room.finalRanking = null;
-                if (room.endReason === undefined) room.endReason = null;
-                if (room.solverToken === undefined) room.solverToken = 0;
-
-                for (const [socketId, p] of Object.entries(room.players)) {
-                    p.disconnected = true;
-                    p.reconnectAttempts = 0;
-                    p.lastSeen = Date.now();
-                    p.disconnectTimer = setTimeout(() => {
-                        removePlayerFromRoom(roomId, socketId);
-                    }, DISCONNECT_GRACE_MS);
-                }
-                if (room.status === 'playing' && Object.keys(room.players).length === 0) {
-                    room.status = 'waiting';
-                    room.startTime = null;
-                    room.roundEndsAt = null;
-                }
-            }
-            return data;
-        }
-    } catch (err) {
-        console.error("Failed to load rooms from disk:", err.message);
-    }
+  if (!fs.existsSync(DATA_FILE)) return {};
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+  } catch (err) {
+    const bad = `${DATA_FILE}.corrupt-${Date.now()}`;
+    console.error(`Room data unreadable (${err.message}); moved to ${bad}`);
+    try { fs.renameSync(DATA_FILE, bad); } catch { /* ignore */ }
     return {};
+  }
+
+  const restored = {};
+  for (const [roomId, saved] of Object.entries(data || {})) {
+    const room = { ...saved };
+    room.lastActivity = room.lastActivity ? new Date(room.lastActivity) : new Date();
+    room.roundEndsAt = room.roundEndsAt ?? null;
+    room.endReason = room.endReason ?? null;
+    room.finalRanking = room.finalRanking ?? null;
+    room.aiSolution = room.aiSolution ?? null;
+    room.aiSolving = false; // no solver survives a restart; it is re-run on demand
+    room.aiStartedAt = null;
+    room.solverToken = room.solverToken || 0;
+    room.roundId = room.roundId || 0;
+    room.busy = false;
+    room.players = room.players || {};
+
+    for (const socketId of Object.keys(room.players)) {
+      const p = room.players[socketId];
+      p.disconnected = true;
+      p.disconnectTimer = setTimeout(() => removePlayerFromRoom(roomId, socketId), DISCONNECT_GRACE_MS);
+    }
+    if (room.status === 'playing' && Object.keys(room.players).length === 0) {
+      room.status = 'waiting';
+      room.startTime = null;
+      room.roundEndsAt = null;
+    }
+    if (Object.keys(room.players).length === 0) continue; // nobody left to resume
+    restored[roomId] = room;
+  }
+  return restored;
 }
 
-setInterval(() => { saveRoomsToDisk(); }, AUTO_SAVE_INTERVAL);
+function removePlayerFromRoom(roomId, socketId) {
+  const room = rooms[roomId];
+  if (!room || !room.players[socketId]) return;
 
-// Timer tick
-setInterval(() => {
-    const now = Date.now();
-    for (const [roomId, room] of Object.entries(rooms)) {
-        if (room.status === 'playing' && room.roundEndsAt && now >= room.roundEndsAt) {
-            endRound(roomId, 'timeout');
-        }
-    }
-}, 1000);
+  const { username, disconnectTimer } = room.players[socketId];
+  if (disconnectTimer) clearTimeout(disconnectTimer);
+  delete room.players[socketId];
 
-// ---------- Wikipedia helpers ----------
-async function getRandomArticle() {
-    try {
-        const res = await axios.get('https://en.wikipedia.org/api/rest_v1/page/random/summary', {
-            headers: wikiHeaders
-        });
-        if (res.data.type === 'disambiguation' || res.data.title === 'Special:BadPage' || res.data.extract.length < 50) {
-            console.log(`Skipping problematic random article: ${res.data.title}`);
-            return getRandomArticle();
-        }
-        return { title: res.data.title, pageid: res.data.pageid };
-    } catch (err) {
-        console.error("Error getting random article:", err.message);
-        return { title: "Fruit", pageid: 5970 };
-    }
+  if (room.hostId === socketId) {
+    const remaining = Object.keys(room.players);
+    room.hostId = remaining.length > 0 ? remaining[0] : null;
+  }
+
+  if (Object.keys(room.players).length === 0) {
+    delete rooms[roomId];
+    console.log(`Room ${roomId} is now empty and was deleted.`);
+    scheduleSave();
+    return;
+  }
+
+  touch(room);
+  broadcastRoom(roomId);
+  systemMessage(roomId, `${username} has left the room.`);
+  scheduleSave();
 }
 
-function cleanWikipediaHtml(htmlContent) {
-    const $ = cheerio.load(htmlContent);
+// ---------- Solver orchestration ----------
+const wikiApi = {
+  getOutLinks: wiki.getOutLinks,
+  getInLinks: wiki.getInLinks,
+  getRendered: wiki.getRendered,
+};
 
-    $('.mw-editsection, .infobox, .navbox, .reference, .sistersitebox, .noprint, .metadata, .hatnote, .ambox, .dablink, .portalbox, .catlinks, .reflist, #References, #External_links, #See_also, #Further_reading, #Notes, #Bibliography, .printfooter, .vector-menu-content-list, .mw-cite-backlink, .mw-ui-button').remove();
-    $('*').removeAttr('style');
+function startSolver(roomId) {
+  const room = rooms[roomId];
+  if (!room) return;
 
-    $('*').each((i, el) => {
-        const $el = $(el);
-        $el.removeAttr('class');
-        $el.removeAttr('id');
-        $el.removeAttr('data-mw');
-        $el.removeAttr('data-name');
+  const token = room.solverToken + 1;
+  room.solverToken = token;
+  room.aiSolving = true;
+  room.aiSolution = null;
+  room.aiStartedAt = Date.now();
+  const { startArticle, goalArticle } = room;
+
+  solvePath(startArticle, goalArticle, wikiApi, { timeoutMs: SOLVER_TIMEOUT_MS })
+    .catch((err) => {
+      console.error('Solver error:', err.message);
+      return { found: false, path: [], clicks: -1, timeMs: 0, reason: 'error' };
+    })
+    .then((solution) => {
+      const r = rooms[roomId];
+      // Ignore results for a round that has since been replaced.
+      if (!r || r.solverToken !== token || r.startArticle !== startArticle || r.goalArticle !== goalArticle) return;
+      r.aiSolution = solution;
+      r.aiSolving = false;
+      r.aiStartedAt = null;
+      scheduleSave();
+      broadcastRoom(roomId);
     });
 
-    $('a').each((i, link) => {
-        const $link = $(link);
-        let href = $link.attr('href');
-        if (href && href.startsWith('/wiki/')) {
-            const articleTitle = href.substring(6).split('#')[0];
-            $link.attr('href', '#');
-            $link.attr('data-title', decodeURIComponent(articleTitle).replace(/_/g, ' '));
-            $link.removeAttr('title');
-        } else {
-            if (href && !href.startsWith('http')) {
-                $link.attr('href', 'https://en.wikipedia.org' + href);
-            }
-            $link.attr('target', '_blank');
-            $link.attr('rel', 'noopener noreferrer');
-        }
-    });
-
-    $('img').each((i, img) => {
-        const $img = $(img);
-        let src = $img.attr('src');
-        if (src && src.startsWith('//')) {
-            $img.attr('src', 'https:' + src);
-        } else if (src && src.startsWith('/')) {
-            $img.attr('src', 'https://en.wikipedia.org' + src);
-        }
-        $img.removeAttr('width').removeAttr('height');
-    });
-
-    $('table').addClass('wiki-table');
-    $('span.IPA').remove();
-    $('span[lang="en-fonipa"]').remove();
-    $('a.mw-disambig').removeAttr('class');
-
-    return $.html();
+  scheduleSave();
+  broadcastRoom(roomId);
 }
 
-// Fetch mainspace outgoing links for a title. Returns { canonicalTitle, links } or null.
-async function getLinksForTitle(title) {
-    try {
-        const url = `https://en.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(title)}&format=json&prop=links&redirects=1&origin=*`;
-        const res = await axios.get(url, { headers: wikiHeaders, timeout: 15000 });
-        if (res.data.error || !res.data.parse?.links) return null;
-
-        const links = res.data.parse.links
-            .filter(l => l.ns === 0 && l.exists !== false)
-            .map(l => normalizeTitle(l['*']))
-            .filter(t => t && !t.includes(':'))
-            .slice(0, SOLVER_MAX_LINKS_PER_NODE);
-
-        return { canonicalTitle: normalizeTitle(res.data.parse.title), links };
-    } catch (err) {
-        return null;
-    }
+// ---------- Game logic ----------
+function isGoal(room, article) {
+  return (room.goalPageId && article.pageid === room.goalPageId) || wiki.sameTitle(article.title, room.goalArticle);
 }
 
-/**
- * CORRECTED SOLVER — plain unidirectional BFS.
- *
- * Why this is correct where the old bidirectional one was not:
- *   - Every node stores exactly one `parent` = the node it was FIRST discovered from.
- *   - Reconstruction walks parents from goal → start, so every hop is a real
- *     `parent → child` link that we actually observed via getLinksForTitle.
- *   - No mixing of forward/backward parent maps, so no phantom edges.
- *
- * Cost: bounded by SOLVER_NODE_BUDGET + SOLVER_MAX_DEPTH + SOLVER_TIMEOUT_MS.
- * Wikipedia is small-world (diameter ~4), so in practice this finishes in 1–3s.
- */
-async function solveOptimalPath(startTitle, goalTitle) {
-    const t0 = Date.now();
-    const start = normalizeTitle(startTitle);
-    const goal = normalizeTitle(goalTitle);
-
-    if (start === goal) {
-        return { path: [start], clicks: 0, timeMs: 0, found: true };
+function eliminateSlowerPlayers(roomId) {
+  const room = rooms[roomId];
+  const finishers = Object.values(room.players).filter((p) => p.finished && !p.lost);
+  if (finishers.length === 0) return;
+  const best = Math.min(...finishers.map((p) => p.clicks));
+  for (const p of Object.values(room.players)) {
+    if (!p.finished && p.clicks > best) {
+      p.finished = true;
+      p.lost = true;
+      systemMessage(roomId, `${p.username} has been eliminated (too many clicks).`);
     }
-
-    // parent map: title -> parent title (or null for start)
-    const parent = new Map();
-    parent.set(start, null);
-    // For the goal, we want to recognize it either by exact title or by
-    // canonical title returned from the API (in case goal title is a redirect).
-    let goalCanonical = goal;
-
-    let layer = [start];
-    let nodesFetched = 0;
-    let depth = 0;
-    let found = false;
-
-    while (layer.length > 0 && depth < SOLVER_MAX_DEPTH && !found) {
-        if (Date.now() - t0 > SOLVER_TIMEOUT_MS) break;
-        if (nodesFetched >= SOLVER_NODE_BUDGET) break;
-
-        // Fetch this entire layer in parallel (bounded)
-        const fetchable = layer.slice(0, Math.max(1, SOLVER_NODE_BUDGET - nodesFetched));
-        const results = await Promise.all(fetchable.map(t => getLinksForTitle(t)));
-        nodesFetched += fetchable.length;
-
-        const nextLayer = [];
-        for (let i = 0; i < fetchable.length; i++) {
-            const title = fetchable[i];
-            const data = results[i];
-            if (!data) continue;
-
-            // If this node was a redirect, note its canonical name.
-            // (Useful in case the goal is written as a redirect.)
-            if (data.canonicalTitle && data.canonicalTitle !== title) {
-                // Alias it so we don't lose the path through the redirect target
-                if (!parent.has(data.canonicalTitle)) {
-                    parent.set(data.canonicalTitle, parent.get(title));
-                }
-            }
-
-            for (const link of data.links) {
-                if (parent.has(link)) continue;
-                parent.set(link, title);
-                nextLayer.push(link);
-
-                if (link === goal || link === goalCanonical) {
-                    found = true;
-                    break;
-                }
-            }
-            if (found) break;
-        }
-
-        if (found) break;
-        layer = nextLayer;
-        depth++;
-        if (SOLVER_LAYER_DELAY_MS > 0) {
-            await new Promise(r => setTimeout(r, SOLVER_LAYER_DELAY_MS));
-        }
-    }
-
-    if (!found) {
-        return { path: [], clicks: -1, timeMs: Date.now() - t0, found: false };
-    }
-
-    // Reconstruct goal → start, then reverse.
-    const path = [];
-    let cur = goal;
-    // If we found via canonical alias, use the canonical key.
-    if (!parent.has(cur)) {
-        // try to find any key equal to goalCanonical
-        cur = goalCanonical;
-        if (!parent.has(cur)) {
-            return { path: [], clicks: -1, timeMs: Date.now() - t0, found: false };
-        }
-    }
-    while (cur !== null && cur !== undefined) {
-        path.unshift(cur);
-        cur = parent.get(cur);
-    }
-
-    // Sanity: verify every consecutive pair is a real edge we observed.
-    // We don't re-fetch here (too expensive); trust the parent map, which
-    // only ever stored edges from getLinksForTitle output.
-
-    return {
-        path,
-        clicks: path.length - 1,
-        timeMs: Date.now() - t0,
-        found: true,
-    };
+  }
 }
 
-// Small BFS used at endRound to measure remaining distance from a player's
-// current article to the goal. Returns -1 if not reachable within limits.
-async function shortestRemainingDistance(fromTitle, goalTitle, maxDepth = 4, nodeBudget = 300, timeoutMs = CLOSENESS_PROBE_TIMEOUT_MS) {
-    const t0 = Date.now();
-    const start = normalizeTitle(fromTitle);
-    const goal = normalizeTitle(goalTitle);
-    if (start === goal) return 0;
+// Shared by navigate / retry: records a validated move.
+function applyMove(roomId, player, article) {
+  const room = rooms[roomId];
+  player.currentArticle = article.title;
+  player.clicks += 1;
+  player.history.push(article.title);
+  player.points -= 10;
 
-    const visited = new Set([start]);
-    let layer = [start];
-    let depth = 0;
-    let fetched = 0;
+  if (isGoal(room, article)) {
+    player.finished = true;
+    player.time = (Date.now() - room.startTime) / 1000;
+    player.points += Math.max(0, 1000 - player.clicks * 20);
+    systemMessage(roomId, `${player.username} reached the goal in ${player.clicks} clicks!`);
+  }
 
-    while (layer.length > 0 && depth < maxDepth) {
-        if (Date.now() - t0 > timeoutMs) break;
-        if (fetched >= nodeBudget) break;
-        const slice = layer.slice(0, Math.max(1, nodeBudget - fetched));
-        const results = await Promise.all(slice.map(t => getLinksForTitle(t)));
-        fetched += slice.length;
+  eliminateSlowerPlayers(roomId);
 
-        const next = [];
-        for (let i = 0; i < slice.length; i++) {
-            const data = results[i];
-            if (!data) continue;
-            for (const link of data.links) {
-                if (visited.has(link)) continue;
-                if (link === goal) return depth + 1;
-                visited.add(link);
-                next.push(link);
-            }
-        }
-        layer = next;
-        depth++;
-    }
-    return -1;
-}
-
-async function getHint(currentTitle, targetTitle) {
-    try {
-        const cur = currentTitle.replace(/_/g, ' ');
-        const tar = targetTitle.replace(/_/g, ' ');
-
-        const [articleData, targetSummary] = await Promise.all([
-            getArticleData(cur),
-            getArticleSummary(tar)
-        ]);
-
-        if (!articleData) return ["Try navigating to a more general topic first."];
-
-        const currentLinks = articleData.links;
-
-        const [targetRes, targetCats] = await Promise.all([
-            axios.get(`https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(tar)}&prop=linkshere&lhlimit=500&format=json`, { headers: wikiHeaders }),
-            axios.get(`https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(tar)}&prop=categories&cllimit=50&format=json`, { headers: wikiHeaders })
-        ]);
-
-        const pages = targetRes.data.query?.pages || {};
-        const pageId = Object.keys(pages)[0];
-        const linksToTarget = pages[pageId]?.linkshere?.map(l => l.title) || [];
-
-        if (currentLinks.some(l => l.toLowerCase() === tar.toLowerCase())) {
-            return [tar];
-        }
-
-        const directHints = currentLinks.filter(link => linksToTarget.includes(link));
-        if (directHints.length > 0) {
-            return directHints.sort((a, b) => a.length - b.length).slice(0, 2);
-        }
-
-        const getKeywords = (text) => text.toLowerCase()
-            .replace(/[^a-z0-9\s]/g, '')
-            .split(/\s+/)
-            .filter(w => w.length > 4 && !['about', 'after', 'before', 'could', 'every', 'from', 'great', 'have', 'their', 'there', 'these', 'they', 'this', 'were', 'which', 'would'].includes(w));
-
-        const targetKeywords = new Set([
-            ...getKeywords(tar),
-            ...(targetSummary ? getKeywords(targetSummary.extract) : [])
-        ]);
-
-        const scoredLinks = currentLinks.map(link => {
-            const linkWords = getKeywords(link);
-            let score = 0;
-            linkWords.forEach(word => {
-                if (targetKeywords.has(word)) score += 2;
-                targetKeywords.forEach(tWord => {
-                    if (tWord.includes(word) || word.includes(tWord)) score += 1;
-                });
-            });
-            return { link, score };
-        }).filter(item => item.score > 0).sort((a, b) => b.score - a.score);
-
-        if (scoredLinks.length > 0) return scoredLinks.slice(0, 2).map(i => i.link);
-
-        const catPages = targetCats.data.query?.pages || {};
-        const catPageId = Object.keys(catPages)[0];
-        const categories = (catPages[catPageId]?.categories?.map(c => c.title.replace('Category:', '').toLowerCase()) || [])
-            .filter(c => !c.includes('articles') && !c.includes('wikipedia') && !c.includes('webarchive'));
-
-        const catHints = currentLinks.filter(link => {
-            const l = link.toLowerCase();
-            return categories.some(cat => l.includes(cat) || cat.includes(l));
-        });
-        if (catHints.length > 0) return catHints.slice(0, 2);
-
-        const broadTopics = ['History', 'Geography', 'Science', 'Society', 'Culture', 'Technology', 'Mathematics', 'Philosophy', 'Art', 'Nature'];
-        const broadHints = currentLinks.filter(l => broadTopics.some(t => l.includes(t)));
-        if (broadHints.length > 0) return broadHints.slice(0, 2);
-
-        return ["Try navigating to a more general topic first."];
-    } catch (err) {
-        console.error("Hint generation failed:", err.message);
-        return ["Try a related major category."];
-    }
-}
-
-async function getArticleData(title) {
-    try {
-        const url = `https://en.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(title)}&format=json&prop=text|links&mobileformat=1&origin=*`;
-        const res = await axios.get(url, { headers: wikiHeaders });
-
-        if (res.data.error) {
-            console.error("Wikipedia API 'parse' error for article:", title, res.data.error.info);
-            return null;
-        }
-
-        if (!res.data.parse || !res.data.parse.text || !res.data.parse.links) {
-            console.warn(`Wikipedia API 'parse' data missing for title: "${title}".`);
-            return null;
-        }
-
-        const rawHtml = res.data.parse.text['*'];
-        const cleanedHtml = cleanWikipediaHtml(rawHtml);
-
-        const $ = cheerio.load(cleanedHtml);
-        const visibleLinks = [];
-        $('a[data-title]').each((i, el) => {
-            const title = $(el).attr('data-title');
-            if (title && !title.includes(':') && !visibleLinks.includes(title)) {
-                visibleLinks.push(title);
-            }
-        });
-
-        return {
-            html: cleanedHtml,
-            links: visibleLinks,
-            title: res.data.parse.title,
-            pageid: res.data.parse.pageid
-        };
-    } catch (err) {
-        console.error(`Error fetching article data for "${title}":`, err.message);
-        return null;
-    }
-}
-
-async function getArticleSummary(title) {
-    try {
-        const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`;
-        const res = await axios.get(url, { headers: wikiHeaders });
-
-        if (res.data.type === 'disambiguation' || res.data.title === 'Not found' || !res.data.extract) {
-            console.warn(`Wikipedia summary API returned incomplete data for: "${title}".`);
-            return null;
-        }
-
-        return res.data;
-    } catch (err) {
-        console.error("Error fetching article summary:", err.message);
-        return null;
-    }
-}
-
-// Compute how close a player is to the goal using real BFS distance.
-async function computeRemainingDistance(room, player) {
-    if (!player || !player.currentArticle) return -1;
-    return shortestRemainingDistance(player.currentArticle, room.goalArticle);
+  touch(room);
+  if (Object.values(room.players).every((p) => p.finished)) {
+    endRound(roomId, 'allFinished');
+  } else {
+    scheduleSave();
+    broadcastRoom(roomId);
+  }
 }
 
 async function endRound(roomId, reason) {
-    const room = rooms[roomId];
-    if (!room || room.status === 'finished') return;
+  const room = rooms[roomId];
+  if (!room || room.status !== 'playing') return;
 
-    room.status = 'finished';
-    room.roundEndsAt = null;
-    room.endReason = reason;
+  room.status = 'finished';
+  room.roundEndsAt = null;
+  room.endReason = reason;
+  room.finalRanking = null;
+  touch(room);
+  const roundId = room.roundId;
+  systemMessage(roomId, reason === 'timeout' ? "⏰ Time's up! The race has ended." : '🏁 All players have finished!');
+  broadcastRoom(roomId);
 
-    const players = Object.values(room.players);
+  // Measure how far each unfinished player still is from the goal.
+  const players = Object.values(room.players);
+  const distance = new Map();
+  await Promise.all(players.map(async (p) => {
+    if (p.finished && !p.lost) return;
+    const sol = await solvePath(p.currentArticle, room.goalArticle, wikiApi, {
+      timeoutMs: CLOSENESS_TIMEOUT_MS,
+      maxAttempts: 1,
+    }).catch(() => null);
+    distance.set(p.id, sol && sol.found ? sol.clicks : -1);
+  }));
 
-    // For unfinished players, probe their real remaining distance in parallel.
-    const distanceMap = new Map();
-    await Promise.all(players.map(async p => {
-        if (p.finished) {
-            distanceMap.set(p.id, p.lost ? Infinity : -p.clicks); // finished/win sorts by clicks
-        } else {
-            try {
-                const d = await computeRemainingDistance(room, p);
-                distanceMap.set(p.id, d);
-            } catch {
-                distanceMap.set(p.id, -1);
-            }
-        }
-    }));
+  // The round may have been reset while we were measuring.
+  if (rooms[roomId] !== room || room.roundId !== roundId || room.status !== 'finished') return;
 
-    players.sort((a, b) => {
-        const aWin = a.finished && !a.lost;
-        const bWin = b.finished && !b.lost;
-        if (aWin && !bWin) return -1;
-        if (bWin && !aWin) return 1;
-        if (aWin && bWin) return (a.clicks || 0) - (b.clicks || 0);
+  // Tiers: winners, then close-but-unfinished, then unknown distance, then eliminated.
+  const tier = (p) => {
+    if (p.finished && !p.lost) return 0;
+    if (p.lost) return 3;
+    return distance.get(p.id) >= 0 ? 1 : 2;
+  };
+  players.sort((a, b) => {
+    const ta = tier(a);
+    const tb = tier(b);
+    if (ta !== tb) return ta - tb;
+    if (ta === 0) return (a.clicks - b.clicks) || ((a.time ?? 1e12) - (b.time ?? 1e12));
+    if (ta === 1) return (distance.get(a.id) - distance.get(b.id)) || (a.clicks - b.clicks);
+    if (ta === 2) return b.clicks - a.clicks; // more progress made = better guess
+    return a.clicks - b.clicks;
+  });
 
-        const ad = distanceMap.get(a.id);
-        const bd = distanceMap.get(b.id);
-        // Players who have a real distance (>=0) rank above those with -1 (unknown)
-        if (ad >= 0 && bd < 0) return -1;
-        if (bd >= 0 && ad < 0) return 1;
-        if (ad >= 0 && bd >= 0) {
-            if (ad !== bd) return ad - bd; // smaller = closer = better
-            return (a.clicks || 0) - (b.clicks || 0);
-        }
-        // Both unknown: more clicks is a weak signal of progress
-        return (b.clicks || 0) - (a.clicks || 0);
-    });
+  room.finalRanking = players.map((p) => ({
+    id: p.id,
+    username: p.username,
+    clicks: p.clicks,
+    finished: p.finished,
+    lost: !!p.lost,
+    time: p.time ?? null,
+    closeness: p.finished && !p.lost ? 0 : (distance.get(p.id) ?? -1),
+  }));
 
-    room.finalRanking = players.map(p => {
-        const raw = distanceMap.get(p.id);
-        return {
-            id: p.id,
-            username: p.username,
-            clicks: p.clicks,
-            finished: p.finished,
-            lost: !!p.lost,
-            time: p.time ?? null,
-            // Store either real remaining distance (>=0) or -1 if unknown.
-            closeness: p.finished && !p.lost ? 0 : (raw >= 0 ? raw : -1),
-        };
-    });
-
-    scheduleSave();
-    io.to(roomId).emit('roomUpdate', getCleanRoomData(room));
-    io.to(roomId).emit('chatMessage', {
-        username: 'System',
-        message: reason === 'timeout'
-            ? "⏰ Time's up! The race has ended."
-            : '🏁 All players have finished!',
-        timestamp: Date.now(),
-    });
+  scheduleSave();
+  broadcastRoom(roomId);
 }
 
-// Solver orchestration with token guard.
-function startSolverForRoom(roomId) {
-    const room = rooms[roomId];
-    if (!room) return;
+// Hints: heuristic (default) or the solver's next click (HINT_MODE=smart).
+async function heuristicHints(current, goal) {
+  const [cur, inLinks, summary, categories] = await Promise.all([
+    wiki.getRendered(current),
+    wiki.getInLinks(goal),
+    wiki.getSummary(goal),
+    wiki.getCategories(goal),
+  ]);
+  if (!cur) return ['Try navigating to a more general topic first.'];
 
-    const token = (room.solverToken || 0) + 1;
-    room.solverToken = token;
-    room.aiSolving = true;
-    room.aiSolution = null;
+  const links = cur.links;
+  if (links.some((l) => wiki.sameTitle(l, goal))) return [goal];
 
-    const startTitle = room.startArticle;
-    const goalTitle = room.goalArticle;
+  const sources = new Set((inLinks?.sources || []).map((s) => s.toLowerCase()));
+  const direct = links.filter((l) => sources.has(l.toLowerCase()));
+  if (direct.length > 0) return direct.sort((a, b) => a.length - b.length).slice(0, 2);
 
-    solveOptimalPath(startTitle, goalTitle)
-        .then(sol => {
-            const r = rooms[roomId];
-            if (!r || r.solverToken !== token) return;
-            if (r.startArticle !== startTitle || r.goalArticle !== goalTitle) return;
-            r.aiSolution = sol;
-            r.aiSolving = false;
-            scheduleSave();
-            io.to(roomId).emit('roomUpdate', getCleanRoomData(r));
-        })
-        .catch(err => {
-            console.error('Solver failed:', err.message);
-            const r = rooms[roomId];
-            if (!r || r.solverToken !== token) return;
-            r.aiSolution = { path: [], clicks: -1, timeMs: 0, found: false };
-            r.aiSolving = false;
-            io.to(roomId).emit('roomUpdate', getCleanRoomData(r));
-        });
+  const STOP = new Set(['about', 'after', 'before', 'could', 'every', 'from', 'great', 'have', 'their', 'there', 'these', 'they', 'this', 'were', 'which', 'would']);
+  const keywords = (text) => String(text || '').toLowerCase()
+    .replace(/[^a-z0-9\s]/g, '')
+    .split(/\s+/)
+    .filter((w) => w.length > 4 && !STOP.has(w));
+
+  const targetWords = new Set([...keywords(goal), ...keywords(summary?.extract)]);
+  const scored = links
+    .map((link) => {
+      let score = 0;
+      for (const w of keywords(link)) {
+        if (targetWords.has(w)) score += 2;
+        for (const t of targetWords) if (t.includes(w) || w.includes(t)) score += 1;
+      }
+      return { link, score };
+    })
+    .filter((i) => i.score > 0)
+    .sort((a, b) => b.score - a.score);
+  if (scored.length > 0) return scored.slice(0, 2).map((i) => i.link);
+
+  const catHints = links.filter((link) => {
+    const l = link.toLowerCase();
+    return categories.some((c) => l.includes(c) || c.includes(l));
+  });
+  if (catHints.length > 0) return catHints.slice(0, 2);
+
+  return ['Try navigating to a more general topic first.'];
 }
 
-// ----------------------------------
+async function computeHints(current, goal) {
+  if (HINT_MODE === 'smart') {
+    const sol = await solvePath(current, goal, wikiApi, { timeoutMs: 8000, maxAttempts: 2 }).catch(() => null);
+    if (sol && sol.found && sol.path.length > 1) return [sol.path[1]];
+  }
+  return heuristicHints(current, goal).catch((err) => {
+    console.error('Hint generation failed:', err.message);
+    return ['Try a related major category.'];
+  });
+}
+
+// ---------- Socket.IO ----------
+const app = express();
+app.use(cors({ origin: CORS_ORIGIN }));
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: CORS_ORIGIN } });
+
+// Returns the room only if this socket has joined it.
+function roomForSocket(socket, roomId) {
+  const id = sanitizeRoomId(roomId);
+  if (!id || socket.data.roomId !== id) return null;
+  return rooms[id] || null;
+}
+
+function playerFor(socket, roomId) {
+  const room = roomForSocket(socket, roomId);
+  const player = room?.players[socket.id];
+  return room && player ? { room, player, roomId: socket.data.roomId } : null;
+}
+
+function emitNavError(socket, message, failedTargetTitle, retryable) {
+  socket.emit('articleNavigationError', { message, failedTargetTitle, retryable });
+}
+
+// Handles both a new click and a retry of a failed click.
+async function handleNavigate(socket, payload) {
+  const ctx = playerFor(socket, payload?.roomId);
+  if (!ctx) return;
+  const { room, player, roomId } = ctx;
+  const target = sanitizeTitle(payload?.targetTitle);
+  if (!target) return emitNavError(socket, 'Invalid link.', '', false);
+  if (room.status !== 'playing' || player.finished || isRoundOver(room)) return;
+
+  const fromArticle = player.currentArticle;
+
+  // Anti-cheat: the target must be a link on the page the player is viewing.
+  const source = await wiki.getRendered(fromArticle);
+  if (!source) {
+    return emitNavError(socket, `Couldn't check the links on "${fromArticle}". Try again.`, target, true);
+  }
+  if (!source.links.some((l) => wiki.sameTitle(l, target))) {
+    return emitNavError(socket, `"${target}" isn't a link on this page.`, target, false);
+  }
+
+  const dest = await wiki.getRendered(target);
+  if (!dest) {
+    return emitNavError(socket, `Oops! We couldn't load "${target}". It might have been deleted, renamed, or there was a temporary issue.`, target, true);
+  }
+
+  // The player may have moved (or the round ended) while we were fetching.
+  if (rooms[roomId] !== room || player.currentArticle !== fromArticle || player.finished || room.status !== 'playing') return;
+  if (wiki.sameTitle(dest.title, fromArticle)) return;
+
+  applyMove(roomId, player, dest);
+}
+
+function on(socket, event, handler) {
+  socket.on(event, (payload) => {
+    Promise.resolve()
+      .then(() => handler(payload))
+      .catch((err) => console.error(`Error in "${event}" handler:`, err));
+  });
+}
+
 io.on('connection', (socket) => {
-    socket.on('joinRoom', async ({ roomId, username }) => {
-        socket.join(roomId);
-        socket.data.roomId = roomId;
-        socket.data.username = username;
+  on(socket, 'joinRoom', async (payload) => {
+    const roomId = sanitizeRoomId(payload?.roomId);
+    const username = sanitizeUsername(payload?.username);
+    if (!roomId || !username) {
+      return socket.emit('joinError', { message: 'Room code must be 3–10 digits and your name 3–15 letters or numbers.' });
+    }
 
-        if (!rooms[roomId]) {
-            const startArt = await getRandomArticle();
-            const goalArt = await getRandomArticle();
-            rooms[roomId] = {
-                players: {},
-                startArticle: startArt.title,
-                goalArticle: goalArt.title,
-                goalPageId: goalArt.pageid,
-                status: 'waiting',
-                hostId: null,
-                roundEndsAt: null,
-                aiSolution: null,
-                aiSolving: false,
-                finalRanking: null,
-                endReason: null,
-                solverToken: 0,
-            };
-            startSolverForRoom(roomId);
-        }
+    // Leave any previous room this socket was in.
+    if (socket.data.roomId && socket.data.roomId !== roomId) {
+      const prev = socket.data.roomId;
+      socket.leave(prev);
+      removePlayerFromRoom(prev, socket.id);
+    }
 
-        const room = rooms[roomId];
+    const room = await ensureRoom(roomId);
+    socket.join(roomId);
+    socket.data.roomId = roomId;
+    socket.data.username = username;
 
-        const existingEntry = Object.entries(room.players).find(
-            ([, p]) => p.disconnected && p.username.toLowerCase() === username.toLowerCase()
-        );
+    const lower = username.toLowerCase();
+    const reconnecting = Object.entries(room.players).find(
+      ([, p]) => p.disconnected && p.username.toLowerCase() === lower
+    );
 
-        if (existingEntry) {
-            const [oldSocketId, existingPlayer] = existingEntry;
-            if (existingPlayer.disconnectTimer) clearTimeout(existingPlayer.disconnectTimer);
-            delete existingPlayer.disconnectTimer;
-            existingPlayer.disconnected = false;
-            existingPlayer.id = socket.id;
-
-            room.players[socket.id] = existingPlayer;
-            delete room.players[oldSocketId];
-            if (room.hostId === oldSocketId) room.hostId = socket.id;
-
-            io.to(roomId).emit('chatMessage', { username: 'System', message: `${username} reconnected.`, timestamp: Date.now() });
-        } else if (!room.players[socket.id]) {
-            if (Object.keys(room.players).length === 0) {
-                room.hostId = socket.id;
-            }
-            room.players[socket.id] = {
-                id: socket.id,
-                username,
-                currentArticle: room.startArticle,
-                history: [room.startArticle],
-                clicks: 0,
-                hintCount: 0,
-                points: 0,
-                finished: false,
-                disconnected: false
-            };
-        }
-
-        scheduleSave();
-        io.to(roomId).emit('roomUpdate', getCleanRoomData(room));
-    });
-
-    socket.on('startGame', (roomId) => {
-        if (rooms[roomId]) {
-            rooms[roomId].status = 'playing';
-            rooms[roomId].startTime = Date.now();
-            rooms[roomId].roundEndsAt = Date.now() + ROUND_DURATION_MS;
-            rooms[roomId].endReason = null;
-            rooms[roomId].finalRanking = null;
-            scheduleSave();
-            io.to(roomId).emit('roomUpdate', getCleanRoomData(rooms[roomId]));
-            io.to(roomId).emit('chatMessage', {
-                username: 'System',
-                message: `Race started! You have ${Math.round(ROUND_DURATION_MS / 60000)} minute(s).`,
-                timestamp: Date.now(),
-            });
-        }
-    });
-
-    socket.on('playAgain', async (roomId) => {
-        if (rooms[roomId] && (rooms[roomId].status === 'finished' || rooms[roomId].status === 'playing')) {
-            if (rooms[roomId].hostId !== socket.id) return;
-
-            const startArt = await getRandomArticle();
-            const goalArt = await getRandomArticle();
-            rooms[roomId].status = 'waiting';
-            rooms[roomId].startArticle = startArt.title;
-            rooms[roomId].goalArticle = goalArt.title;
-            rooms[roomId].goalPageId = goalArt.pageid;
-            rooms[roomId].startTime = null;
-            rooms[roomId].roundEndsAt = null;
-            rooms[roomId].aiSolution = null;
-            rooms[roomId].aiSolving = false;
-            rooms[roomId].finalRanking = null;
-            rooms[roomId].endReason = null;
-
-            Object.keys(rooms[roomId].players).forEach(id => {
-                const p = rooms[roomId].players[id];
-                p.currentArticle = rooms[roomId].startArticle;
-                p.history = [rooms[roomId].startArticle];
-                p.clicks = 0;
-                p.hintCount = 0;
-                p.points = 0;
-                p.finished = false;
-                p.lost = false;
-                delete p.time;
-            });
-
-            scheduleSave();
-            io.to(roomId).emit('roomUpdate', getCleanRoomData(rooms[roomId]));
-            io.to(roomId).emit('chatMessage', { username: 'System', message: 'New round! Solver is computing the optimal path...', timestamp: Date.now() });
-
-            startSolverForRoom(roomId);
-        }
-    });
-
-    // Core navigation handler
-    socket.on('navigate', async ({ roomId, targetTitle }) => {
-        const room = rooms[roomId];
-        const player = room?.players[socket.id];
-        if (!room || !player || player.finished) return;
-        if (room.status !== 'playing') return;
-        if (room.roundEndsAt && Date.now() >= room.roundEndsAt) return;
-
-        const normalizedTarget = targetTitle.replace(/ /g, '_');
-        const articleData = await getArticleData(normalizedTarget);
-
-        if (!articleData) {
-            socket.emit('articleNavigationError', {
-                message: `Oops! We couldn't load "${targetTitle}". It might have been deleted, renamed, or there was a temporary issue.`,
-                failedTargetTitle: targetTitle
-            });
-            return;
-        }
-
-        // Guard against duplicate rapid clicks on the same target
-        const canonicalTitle = articleData.title.replace(/ /g, '_');
-        if (player.currentArticle === canonicalTitle) return;
-
-        player.currentArticle = canonicalTitle;
-        player.clicks += 1;
-        player.history.push(canonicalTitle);
-        player.points -= 10;
-
-        if (articleData.pageid === room.goalPageId) {
-            player.finished = true;
-            player.time = (Date.now() - room.startTime) / 1000;
-            player.points += Math.max(0, 1000 - (player.clicks * 20));
-            io.to(roomId).emit('chatMessage', { username: 'System', message: `${player.username} reached the goal in ${player.clicks} clicks!`, timestamp: Date.now() });
-        }
-
-        const finishers = Object.values(room.players).filter(p => p.finished && !p.lost);
-        if (finishers.length > 0) {
-            const bestClicks = Math.min(...finishers.map(p => p.clicks));
-            Object.values(room.players).forEach(p => {
-                if (!p.finished && p.clicks > bestClicks) {
-                    p.finished = true;
-                    p.lost = true;
-                    io.to(roomId).emit('chatMessage', { username: 'System', message: `${p.username} has been eliminated (too many clicks).`, timestamp: Date.now() });
-                }
-            });
-        }
-
-        const allFinished = Object.values(room.players).every(p => p.finished);
-        if (allFinished) {
-            endRound(roomId, 'allFinished');
-        } else {
-            scheduleSave();
-            io.to(roomId).emit('roomUpdate', getCleanRoomData(room));
-        }
-    });
-
-    // NEW: back navigation without penalizing clicks
-    socket.on('goBack', async ({ roomId }) => {
-        const room = rooms[roomId];
-        const player = room?.players[socket.id];
-        if (!room || !player || player.finished) return;
-        if (room.status !== 'playing') return;
-        if (room.roundEndsAt && Date.now() >= room.roundEndsAt) return;
-        if (player.history.length <= 1) return;
-
-        const previousArticle = player.history[player.history.length - 2];
-        // Validate the article still loads
-        const articleData = await getArticleData(previousArticle);
-        if (!articleData) {
-            socket.emit('articleNavigationError', {
-                message: `Couldn't reload "${previousArticle.replace(/_/g, ' ')}".`,
-                failedTargetTitle: previousArticle.replace(/_/g, ' '),
-            });
-            return;
-        }
-
-        // Pop history (remove current), but DO NOT increment clicks or deduct points.
-        player.history.pop();
-        player.currentArticle = articleData.title.replace(/ /g, '_');
-
-        scheduleSave();
-        io.to(roomId).emit('roomUpdate', getCleanRoomData(room));
-    });
-
-    // NEW: retry the last failed target without penalizing clicks
-    socket.on('retryNavigation', async ({ roomId, targetTitle }) => {
-        const room = rooms[roomId];
-        const player = room?.players[socket.id];
-        if (!room || !player || player.finished) return;
-        if (room.status !== 'playing') return;
-        if (room.roundEndsAt && Date.now() >= room.roundEndsAt) return;
-
-        const normalizedTarget = targetTitle.replace(/ /g, '_');
-        const articleData = await getArticleData(normalizedTarget);
-
-        if (!articleData) {
-            socket.emit('articleNavigationError', {
-                message: `Still couldn't load "${targetTitle}".`,
-                failedTargetTitle: targetTitle,
-            });
-            return;
-        }
-
-        const canonicalTitle = articleData.title.replace(/ /g, '_');
-        if (player.currentArticle === canonicalTitle) return;
-
-        // Retry is treated like a normal navigation (it counts as a click because
-        // the player is genuinely moving forward), but if the target was the SAME
-        // as the current page we bail above.
-        player.currentArticle = canonicalTitle;
-        player.clicks += 1;
-        player.history.push(canonicalTitle);
-        player.points -= 10;
-
-        if (articleData.pageid === room.goalPageId) {
-            player.finished = true;
-            player.time = (Date.now() - room.startTime) / 1000;
-            player.points += Math.max(0, 1000 - (player.clicks * 20));
-            io.to(roomId).emit('chatMessage', { username: 'System', message: `${player.username} reached the goal in ${player.clicks} clicks!`, timestamp: Date.now() });
-        }
-
-        const finishers = Object.values(room.players).filter(p => p.finished && !p.lost);
-        if (finishers.length > 0) {
-            const bestClicks = Math.min(...finishers.map(p => p.clicks));
-            Object.values(room.players).forEach(p => {
-                if (!p.finished && p.clicks > bestClicks) {
-                    p.finished = true;
-                    p.lost = true;
-                    io.to(roomId).emit('chatMessage', { username: 'System', message: `${p.username} has been eliminated (too many clicks).`, timestamp: Date.now() });
-                }
-            });
-        }
-
-        const allFinished = Object.values(room.players).every(p => p.finished);
-        if (allFinished) {
-            endRound(roomId, 'allFinished');
-        } else {
-            scheduleSave();
-            io.to(roomId).emit('roomUpdate', getCleanRoomData(room));
-        }
-    });
-
-    socket.on('leaveRoom', ({ roomId }) => {
+    if (reconnecting) {
+      const [oldId, player] = reconnecting;
+      if (player.disconnectTimer) clearTimeout(player.disconnectTimer);
+      delete player.disconnectTimer;
+      player.disconnected = false;
+      player.id = socket.id;
+      room.players[socket.id] = player;
+      delete room.players[oldId];
+      if (room.hostId === oldId) room.hostId = socket.id;
+      systemMessage(roomId, `${username} reconnected.`);
+    } else if (!room.players[socket.id]) {
+      const taken = Object.values(room.players).some((p) => !p.disconnected && p.username.toLowerCase() === lower);
+      if (taken) {
         socket.leave(roomId);
-        removePlayerFromRoom(roomId, socket.id);
-        socket.emit('roomLeftConfirmation');
-    });
+        socket.data.roomId = null;
+        return socket.emit('joinError', { message: `"${username}" is already in this room. Pick another name.` });
+      }
+      if (room.status === 'playing') {
+        socket.leave(roomId);
+        socket.data.roomId = null;
+        return socket.emit('joinError', { message: 'A race is already in progress. You can join when the next round starts.' });
+      }
+      if (!room.hostId) room.hostId = socket.id;
+      room.players[socket.id] = {
+        id: socket.id,
+        username,
+        currentArticle: room.startArticle,
+        history: [room.startArticle],
+        clicks: 0,
+        hintCount: 0,
+        points: 0,
+        finished: false,
+        lost: false,
+        disconnected: false,
+      };
+    }
 
-    socket.on('disconnect', () => {
-        const roomId = socket.data.roomId;
-        const room = roomId && rooms[roomId];
-        const player = room && room.players[socket.id];
-        if (!player) return;
+    touch(room);
+    if (!room.aiSolution && !room.aiSolving) startSolver(roomId);
+    socket.emit('joined', { roomId, username, id: socket.id });
+    scheduleSave();
+    broadcastRoom(roomId);
+  });
 
-        player.disconnected = true;
-        player.disconnectTimer = setTimeout(() => {
-            removePlayerFromRoom(roomId, socket.id);
-        }, DISCONNECT_GRACE_MS);
+  on(socket, 'startGame', (payload) => {
+    const room = roomForSocket(socket, payload?.roomId);
+    if (!room || room.hostId !== socket.id || room.status !== 'waiting') return;
+    if (Object.keys(room.players).length === 0) return;
 
-        scheduleSave();
-        io.to(roomId).emit('roomUpdate', getCleanRoomData(room));
-        io.to(roomId).emit('chatMessage', {
-            username: 'System',
-            message: `${player.username} lost connection. They have a minute or two to reconnect...`,
-            timestamp: Date.now()
-        });
-    });
+    const roomId = socket.data.roomId;
+    room.status = 'playing';
+    room.roundId += 1;
+    room.startTime = Date.now();
+    room.roundEndsAt = room.startTime + ROUND_DURATION_MS;
+    room.endReason = null;
+    room.finalRanking = null;
+    touch(room);
+    scheduleSave();
+    broadcastRoom(roomId);
+    systemMessage(roomId, `Race started! You have ${Math.round(ROUND_DURATION_MS / 60000)} minute(s).`);
+  });
 
-    socket.on('requestHint', ({ roomId }) => {
-        const room = rooms[roomId];
-        const player = room?.players[socket.id];
-        if (room && player && !player.finished && room.status === 'playing') {
-            player.hintCount += 1;
-            player.points -= 50;
-            scheduleSave();
-            io.to(roomId).emit('roomUpdate', getCleanRoomData(room));
-        }
-    });
+  on(socket, 'playAgain', async (payload) => {
+    const room = roomForSocket(socket, payload?.roomId);
+    if (!room || room.hostId !== socket.id || room.busy) return;
+    const roomId = socket.data.roomId;
 
-    // FIXED: ignore client-supplied username, use the server-side one
-    socket.on('chatMessage', ({ roomId, message }) => {
-        const room = rooms[roomId];
-        const player = room?.players[socket.id];
-        if (room && player) {
-            const sanitizedMessage = String(message || '').replace(/</g, "&lt;").replace(/>/g, "&gt;").slice(0, 500);
-            io.to(roomId).emit('chatMessage', {
-                username: player.username,
-                message: sanitizedMessage,
-                timestamp: Date.now()
-            });
-        }
-    });
+    room.busy = true;
+    try {
+      const pair = await pickStartAndGoal();
+      if (rooms[roomId] !== room || room.hostId !== socket.id) return;
+
+      room.status = 'waiting';
+      room.roundId += 1;
+      room.startArticle = pair.start.title;
+      room.goalArticle = pair.goal.title;
+      room.goalPageId = pair.goal.pageid ?? null;
+      room.startTime = null;
+      room.roundEndsAt = null;
+      room.endReason = null;
+      room.finalRanking = null;
+      for (const p of Object.values(room.players)) {
+        p.currentArticle = room.startArticle;
+        p.history = [room.startArticle];
+        p.clicks = 0;
+        p.hintCount = 0;
+        p.points = 0;
+        p.finished = false;
+        p.lost = false;
+        delete p.time;
+      }
+      touch(room);
+      scheduleSave();
+      broadcastRoom(roomId);
+      systemMessage(roomId, 'New round! The AI is computing the optimal path…');
+      startSolver(roomId);
+    } finally {
+      room.busy = false;
+    }
+  });
+
+  on(socket, 'solverRetry', (payload) => {
+    const room = roomForSocket(socket, payload?.roomId);
+    if (!room || room.aiSolving) return;
+    if (room.aiSolution && room.aiSolution.found) return;
+    startSolver(socket.data.roomId);
+  });
+
+  on(socket, 'navigate', (payload) => handleNavigate(socket, payload));
+  on(socket, 'retryNavigation', (payload) => handleNavigate(socket, payload));
+
+  on(socket, 'goBack', async (payload) => {
+    const ctx = playerFor(socket, payload?.roomId);
+    if (!ctx) return;
+    const { room, player, roomId } = ctx;
+    if (room.status !== 'playing' || player.finished || isRoundOver(room)) return;
+    if (player.history.length <= 1) return;
+
+    const current = player.currentArticle;
+    const previous = player.history[player.history.length - 2];
+    const dest = await wiki.getRendered(previous);
+    if (!dest) {
+      return emitNavError(socket, `Couldn't reload "${previous}".`, previous, true);
+    }
+    // Don't apply if the player moved in the meantime.
+    if (rooms[roomId] !== room || player.currentArticle !== current || player.history.at(-1) !== current) return;
+
+    player.history.pop();
+    player.currentArticle = dest.title;
+    touch(room);
+    scheduleSave();
+    broadcastRoom(roomId);
+  });
+
+  on(socket, 'requestHint', async (payload) => {
+    const ctx = playerFor(socket, payload?.roomId);
+    if (!ctx) return;
+    const { room, player, roomId } = ctx;
+    if (room.status !== 'playing' || player.finished) return;
+
+    const now = Date.now();
+    if (now - (hintCooldown.get(socket.id) || 0) < HINT_COOLDOWN_MS) return;
+    hintCooldown.set(socket.id, now);
+
+    player.hintCount += 1;
+    player.points -= 50;
+    touch(room);
+    scheduleSave();
+    broadcastRoom(roomId);
+
+    const hints = await computeHints(player.currentArticle, room.goalArticle);
+    socket.emit('hintResult', { hints });
+  });
+
+  on(socket, 'chatMessage', (payload) => {
+    const ctx = playerFor(socket, payload?.roomId);
+    if (!ctx) return;
+    const text = String(payload?.message ?? '').trim().slice(0, MAX_CHAT_LEN);
+    if (!text) return;
+
+    // Simple rate limit: at most 5 messages per 5 seconds.
+    const now = Date.now();
+    const recent = (chatTimes.get(socket.id) || []).filter((t) => now - t < 5000);
+    if (recent.length >= 5) {
+      chatTimes.set(socket.id, recent);
+      return socket.emit('chatMessage', { username: 'System', message: 'Slow down: you are sending messages too fast.', timestamp: now });
+    }
+    recent.push(now);
+    chatTimes.set(socket.id, recent);
+
+    // React escapes text on render, so the raw message is sent as-is.
+    io.to(ctx.roomId).emit('chatMessage', { username: ctx.player.username, message: text, timestamp: now });
+  });
+
+  on(socket, 'leaveRoom', (payload) => {
+    const roomId = sanitizeRoomId(payload?.roomId);
+    if (!roomId || socket.data.roomId !== roomId) return;
+    socket.leave(roomId);
+    socket.data.roomId = null;
+    removePlayerFromRoom(roomId, socket.id);
+    socket.emit('roomLeftConfirmation');
+  });
+
+  socket.on('disconnect', () => {
+    hintCooldown.delete(socket.id);
+    chatTimes.delete(socket.id);
+    const roomId = socket.data.roomId;
+    const room = roomId && rooms[roomId];
+    const player = room && room.players[socket.id];
+    if (!player) return;
+
+    player.disconnected = true;
+    player.disconnectTimer = setTimeout(() => removePlayerFromRoom(roomId, socket.id), DISCONNECT_GRACE_MS);
+    scheduleSave();
+    broadcastRoom(roomId);
+    systemMessage(roomId, `${player.username} lost connection. They have a minute or two to reconnect…`);
+  });
 });
 
-// FIXED: catch-all for titles containing slashes (e.g. "AC/DC")
-app.get('/api/wiki/*', async (req, res) => {
-    const title = (req.params[0] || '').split('?')[0];
-    if (!title) return res.status(400).json({ error: "Title required" });
-    const data = await getArticleData(title);
-    if (data) res.json(data);
-    else res.status(404).json({ error: "Article not found" });
+// ---------- HTTP endpoints ----------
+app.get('/health', (_req, res) => {
+  res.json({ ok: true, rooms: Object.keys(rooms).length, uptimeSec: Math.round(process.uptime()) });
 });
 
-app.get('/api/wiki-summary/*', async (req, res) => {
-    const title = (req.params[0] || '').split('?')[0];
-    if (!title) return res.status(400).json({ error: "Title required" });
-    const data = await getArticleSummary(title);
-    if (data) res.json(data);
-    else res.status(404).json({ error: "Summary not found" });
+app.get('/api/article', async (req, res) => {
+  const title = sanitizeTitle(req.query.title);
+  if (!title) return res.status(400).json({ error: 'Title required' });
+  try {
+    const data = await wiki.getRendered(title);
+    if (!data) return res.status(404).json({ error: 'Article not found' });
+    res.json({ title: data.title, pageid: data.pageid, html: data.html });
+  } catch (err) {
+    res.status(502).json({ error: `Wikipedia is unavailable right now (${err.message})` });
+  }
 });
 
-app.get('/api/wiki-hint/:current/:target', async (req, res) => {
-    const hints = await getHint(req.params.current, req.params.target);
-    res.json({ hints });
+app.get('/api/wiki-summary', async (req, res) => {
+  const title = sanitizeTitle(req.query.title);
+  if (!title) return res.status(400).json({ error: 'Title required' });
+  try {
+    const data = await wiki.getSummary(title);
+    if (!data) return res.status(404).json({ error: 'Summary not found' });
+    res.json(data);
+  } catch (err) {
+    res.status(502).json({ error: `Wikipedia is unavailable right now (${err.message})` });
+  }
 });
 
-const PORT = process.env.PORT || 3001;
-server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+// ---------- Background maintenance ----------
+setInterval(() => {
+  const now = Date.now();
+  for (const [roomId, room] of Object.entries(rooms)) {
+    if (room.status === 'playing' && room.roundEndsAt && now >= room.roundEndsAt) {
+      endRound(roomId, 'timeout');
+    }
+  }
+}, 1000);
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [roomId, room] of Object.entries(rooms)) {
+    const idle = now - new Date(room.lastActivity || 0).getTime() > ROOM_IDLE_PRUNE_MS;
+    if (idle && Object.keys(room.players).length === 0) {
+      delete rooms[roomId];
+      scheduleSave();
+    }
+  }
+}, 10 * 60 * 1000);
+
+function shutdown() {
+  saveNow();
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+server.listen(PORT, () => console.log(`WikiRace server running on port ${PORT}`));

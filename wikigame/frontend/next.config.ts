@@ -1,8 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  typescript: {
-    ignoreBuildErrors: true,
-  },
+  // Type errors fail the build (they were previously silenced with ignoreBuildErrors).
+  reactStrictMode: true,
   turbopack: {
     root: __dirname,
   },

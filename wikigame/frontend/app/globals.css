@@ -1,6 +1,10 @@
 /* frontend/app/globals.css */
 @import "tailwindcss";
 
+/* Dark mode is driven by a .dark class on <html> (set by the theme toggle, or by the
+   inline script in layout.tsx that follows the OS preference on first visit). */
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
   --background: #ffffff;
   --foreground: #171717;
@@ -24,20 +28,19 @@
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0f0f1a;
-    --foreground: #f1f5f9;
-    --primary-color: #60a5fa;
-    --primary-dark: #3b82f6;
-    --accent-color: #fde047;
-    --border-color: #334155;
-    --light-text: #94a3b8;
-    --gradient-start: #0a0a1a;
-    --gradient-end: #1a1a3a;
-    --card-shadow: 0 20px 60px -15px rgba(0, 0, 0, 0.4);
-    --glow-color: rgba(96, 165, 250, 0.2);
-  }
+.dark {
+  --background: #0f0f1a;
+  --foreground: #f1f5f9;
+  --primary-color: #60a5fa;
+  --primary-dark: #3b82f6;
+  --accent-color: #fde047;
+  --border-color: #334155;
+  --light-text: #94a3b8;
+  --gradient-start: #0a0a1a;
+  --gradient-end: #1a1a3a;
+  --card-shadow: 0 20px 60px -15px rgba(0, 0, 0, 0.4);
+  --glow-color: rgba(96, 165, 250, 0.2);
+  color-scheme: dark;
 }
 
 html, body {
@@ -51,9 +54,39 @@ body {
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  overflow: hidden;
   background: linear-gradient(135deg, var(--gradient-start), var(--gradient-end));
   min-height: 100vh;
+  min-height: 100dvh;
+}
+
+/* Full-height game shell. dvh respects mobile browser toolbars. */
+.app-shell {
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+/* Indeterminate progress bar shown while an article is loading. */
+.progress-bar {
+  height: 3px;
+  width: 100%;
+  background: linear-gradient(90deg, transparent, var(--primary-color), var(--accent-color), transparent);
+  background-size: 200% 100%;
+  animation: progressSlide 1.2s linear infinite;
+}
+
+@keyframes progressSlide {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* Glassmorphism Effects */
@@ -267,6 +300,9 @@ body {
 /* Wikipedia-style tables */
 .wiki-article-container table {
   border-collapse: collapse;
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
   margin: 1em 0;
   font-size: 0.95em;
   width: 100%;
